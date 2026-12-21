@@ -6,31 +6,34 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_REDRAW 0
+/*
+ * GTK4/Cairo Shell Command controller (original medmShellCommand.c filename).
+ */
 
 #include "medm.h"
-#include <Xm/MwmUtil.h>
+#include "cvtFast.h"
+#include <gio/gio.h>
+#include <ctype.h>
 
-#define CMD_APPLY_BTN	0
-#define CMD_CLOSE_BTN	1
-
+/* ================================================================== */
+/* Shell Command                                                      */
+/* ================================================================== */
+static void shellCommandGetValues(ResourceBundle *pRCB, DlElement *p);
 static void shellCommandInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void shellCommandSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void shellCommandSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void shellCommandGetValues(ResourceBundle *pRCB, DlElement *p);
+static void shellCommandDrawElement(DisplayInfo *displayInfo,
+                                    DlElement *dlElement, cairo_t *cr);
+void shellCommandPress(DisplayInfo *di, DlElement *el);
+void shellCommandRelease(DisplayInfo *di, DlElement *el,
+                                double x, double y);
+static void shellCommandActionActivated(GSimpleAction *action,
+                                        GVariant *parameter,
+                                        gpointer user_data);
 
 static DlDispatchTable shellCommandDlDispatchTable = {
     createDlShellCommand,
-    NULL,
+    controllerDestroy,
     executeDlShellCommand,
     hideDlShellCommand,
     writeDlShellCommand,
@@ -43,436 +46,563 @@ static DlDispatchTable shellCommandDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    controllerCleanup,
+    shellCommandDrawElement
+};
 
-/* Global variables */
-
-static Widget cmdMatrix = NULL;
-static String cmdColumnLabels[] = {"Command Label","Command","Arguments",};
-static int cmdColumnMaxLengths[] = {MAX_TOKEN_LENGTH-1,MAX_TOKEN_LENGTH-1,
-				    MAX_TOKEN_LENGTH-1,};
-static short cmdColumnWidths[] = {36,36,36,};
-static unsigned char cmdColumnLabelAlignments[] = {
-    XmALIGNMENT_CENTER, XmALIGNMENT_CENTER, XmALIGNMENT_CENTER,};
-/* and the cmdCells array of strings (filled in from globalResourceBundle...) */
-static String cmdRows[MAX_SHELL_COMMANDS][3];
-static String *cmdCells[MAX_SHELL_COMMANDS];
-
-/* Local function to render the shell command display icon into a
- * pixmap */
-static void renderShellCommandPixmap(Display *display, Pixmap pixmap,
-  Pixel fg, Pixel bg, Dimension width, Dimension height,
-  XFontStruct *font, int icon, char *label)
+static void drawShellCommandIcon(cairo_t *cr, double x, double y,
+                                 double size, Pixel fg, Pixel bg)
 {
-  /* Icon is based on the 25 pixel (w & h) bitmap shellCommand25 */
-    static float rectangleX = (float)(12./25.), rectangleY = (float)(4./25.),
-      rectangleWidth = (float)(3./25.), rectangleHeight = (float)(14./25.);
-    static float dotX = (float)(12./25.), dotY = (float)(20./25.),
-      dotWidth = (float)(3./25.), dotHeight = (float)(3./25.);
-    GC gc = XCreateGC(display,pixmap,0,NULL);
+    double rx = x + (12.0 / 25.0) * size;
+    double ry = y + (4.0 / 25.0) * size;
+    double rw = (3.0 / 25.0) * size;
+    double rh = (14.0 / 25.0) * size;
+    double dx = x + (12.0 / 25.0) * size;
+    double dy = y + (20.0 / 25.0) * size;
+    double dw = (3.0 / 25.0) * size;
+    double dh = (3.0 / 25.0) * size;
 
-  /* Eliminate events that we do not handle anyway */
-    XSetGraphicsExposures(display,gc,False);
+    if(size < 4.0) return;
+    medmSetSourcePixel(cr, bg);
+    cairo_rectangle(cr, x, y, size, size);
+    cairo_fill(cr);
+    medmSetSourcePixel(cr, fg);
+    if(rw < 1.0) rw = 1.0;
+    if(rh < 1.0) rh = 1.0;
+    if(dw < 1.0) dw = 1.0;
+    if(dh < 1.0) dh = 1.0;
+    cairo_rectangle(cr, rx, ry, rw, rh);
+    cairo_fill(cr);
+    cairo_rectangle(cr, dx, dy, dw, dh);
+    cairo_fill(cr);
+}
 
-#if 0
-    print("renderShellCommandPixmap: width=%d height=%d label=|%s|\n",
-      width,height,label?label:"NULL");
-#endif
+static void shellCommandDrawElement(DisplayInfo *displayInfo,
+                                    DlElement *dlElement, cairo_t *cr)
+{
+    DlShellCommand *sc = dlElement->structure.shellCommand;
+    MedmController *pc = controllerGet(dlElement);
+    DlObject *obj = &sc->object;
+    Pixel fg = displayInfo->colormap ? displayInfo->colormap[sc->clr] :
+        MEDM_RGB(0,0,0);
+    Pixel bg = displayInfo->colormap ? displayInfo->colormap[sc->bclr] :
+        MEDM_RGB(187,187,187);
+    Boolean pressed = pc ? pc->pressed : False;
+    Boolean icon = True;
+    const char *text = NULL;
+    int fontIdx, labelCount = 0, i;
+    double innerH, iconSize, tw, total, startX, centerY;
 
-  /* Draw the background */
-    XSetForeground(display,gc,bg);
-    XFillRectangle(display,pixmap,gc,0,0,width,height);
-    XSetForeground(display,gc,fg);
-
-  /* Draw the icon */
-    if(icon) {
-	XFillRectangle(display,pixmap,gc,
-	  (int)(rectangleX*height),
-	  (int)(rectangleY*height),
-	  (Dimension)(MAX(1,(Dimension)(rectangleWidth*height))),
-	  (Dimension)(MAX(1,(Dimension)(rectangleHeight*height))) );
-
-	XFillRectangle(display,pixmap,gc,
-	  (int)(dotX*height),
-	  (int)(dotY*height),
-	  (Dimension)(MAX(1,(Dimension)(dotWidth*height))),
-	  (Dimension)(MAX(1,(Dimension)(dotHeight*height))) );
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        if(sc->command[i].label[0]) labelCount++;
     }
+    medmDrawBevel(cr, obj->x, obj->y, obj->width, obj->height,
+                  !pressed, bg);
 
-  /* Draw the label */
-    if(label && *label) {
-	int base;
-
-	XSetFont(display,gc,font->fid);
-	base=(height+font->ascent-font->descent)/2;
-	XDrawString(display,pixmap,gc,
-	  icon?height:0,base,label,strlen(label));
+    if(sc->label[0] == '\0') {
+        icon = True;
+        text = NULL;
+    } else if(sc->label[0] == '-') {
+        icon = False;
+        text = sc->label + 1;
+    } else {
+        icon = True;
+        text = sc->label;
     }
-
-    XFreeGC(display,gc);
+    fontIdx = controllerFontIndex(obj->height, 0.90);
+    innerH = MIN(obj->width - 8.0, obj->height - 8.0);
+    if(innerH < 4.0) innerH = MAX(2.0, MIN(obj->width, obj->height) - 4.0);
+    iconSize = icon ? innerH : 0.0;
+    tw = (text && *text) ? medmTextWidth(fontIdx, text) : 0.0;
+    total = iconSize + (((text && *text) && icon) ? 3.0 : 0.0) + tw;
+    centerY = obj->y + obj->height / 2.0;
+    if(labelCount > 1) {
+        startX = obj->x + 3.0;
+    } else {
+        startX = obj->x + (obj->width - total) / 2.0;
+    }
+    if(startX < obj->x + 2.0) startX = obj->x + 2.0;
+    if(icon && iconSize >= 4.0) {
+        drawShellCommandIcon(cr, startX, centerY - iconSize / 2.0,
+                             iconSize, fg, bg);
+        startX += iconSize;
+        if(text && *text) startX += 3.0;
+    }
+    if(text && *text) {
+        medmDrawTextClipped(cr, fontIdx, startX,
+            centerY + (medmFontAscent(fontIdx) -
+                       medmFontDescent(fontIdx)) / 2.0,
+            text, fg, obj->x + 2.0, obj->y + 2.0,
+            obj->width - 4.0, obj->height - 4.0);
+    }
 }
 
 void executeDlShellCommand(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    Widget localMenuBar, tearOff;
-    Arg args[16];
-    int nargs;
-    int i, index, icon;
-    char *label;
-    XmString xmString;
-    Pixmap pixmap;
-    Dimension pixmapH, pixmapW;
-    int iNumberOfCommands = 0;
-    DlShellCommand *dlShellCommand = dlElement->structure.shellCommand;
-
-  /* These are widget ids, but they are recorded in the otherChild
-   * widget list as well, for destruction when new shells are selected
-   * at the top level */
-    Widget shellCommandPulldownMenu, shellCommandMenuButton;
-
-#if DEBUG_REDRAW
-    Widget widget;
-    widget=dlElement->widget;
-    print("executeDlShellCommand: %x hidden=%s widget=%x managed=%s\n",
-      dlElement,dlElement->hidden?"Yes":"No",
-      widget,
-      widget?(XtIsManaged(widget)?"Yes":"No"):"NR");
-#endif
-
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
     if(dlElement->hidden) return;
-
-    if(dlElement->widget) {
-      /* The widget already exists */
-	if(displayInfo->traversalMode == DL_EDIT) {
-	  /* In EDIT mode update its dimensions */
-	    DlObject *po = &(dlElement->structure.shellCommand->object);
-	    XtVaSetValues(dlElement->widget,
-	      XmNx, (Position) po->x,
-	      XmNy, (Position) po->y,
-	      XmNwidth, (Dimension) po->width,
-	      XmNheight, (Dimension) po->height,
-	      NULL);
-	} else {
-	  /* In EXECUTE manage it if necessary */
-	    if(!XtIsManaged(dlElement->widget)) {
-		XtManageChild(dlElement->widget);
-	    }
-	}
-	return;
-    }
-
-  /* Count number of commands with non-NULL labels */
-    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	if(dlShellCommand->command[i].label[0] != '\0') {
-	    iNumberOfCommands++;
-	}
-    }
-
-  /* Get the size for the graphic part of pixmap */
-    pixmapH = MIN(dlShellCommand->object.width,
-      dlShellCommand->object.height);
-  /* Allow for shadows, etc. */
-    pixmapH = (unsigned int)MAX(1,(int)pixmapH - 8);
-
-  /* Create the widget depending on the number of items */
-    if(iNumberOfCommands <= 1) {
-      /* Create the pixmap */
-	if(dlShellCommand->label[0] == '\0') {
-	    label=NULL;
-	    index=0;
-	    icon=1;
-	    pixmapW=pixmapH;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else if(dlShellCommand->label[0] == '-') {
-	    int usedWidth;
-
-	    label=dlShellCommand->label+1;
-	    index=messageButtonFontListIndex(dlShellCommand->object.height);
-	    icon=0;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=MAX(usedWidth,1);
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else {
-	    int usedWidth;
-
-	    label=dlShellCommand->label;
-	    index=messageButtonFontListIndex(dlShellCommand->object.height);
-	    icon=1;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=pixmapH+usedWidth;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	}
-      /* Draw the pixmap */
-	renderShellCommandPixmap(display,pixmap,
-	  displayInfo->colormap[dlShellCommand->clr],
-	  displayInfo->colormap[dlShellCommand->bclr],
-	  pixmapW, pixmapH, fontTable[index], icon, label);
-
-      /* Create a push button */
-	nargs = 0;
-	dlElement->widget = createPushButton(
-	  displayInfo->drawingArea,
-	  &(dlShellCommand->object),
-	  displayInfo->colormap[dlShellCommand->clr],
-	  displayInfo->colormap[dlShellCommand->bclr],
-	  pixmap,
-	  NULL,     /* There a pixmap, not a label on the button */
-	  (XtPointer)displayInfo);
-      /* Add the callbacks for bringing up the menu */
-	if(globalDisplayListTraversalMode == DL_EXECUTE) {
-	    int i;
-
-	  /* Check the display array to find the first non-empty one */
-	    for(i=0; i < MAX_RELATED_DISPLAYS; i++) {
-		if(*(dlShellCommand->command[i].label)) {
-		    XtAddCallback(dlElement->widget,XmNactivateCallback,
-		      (XtCallbackProc)dmExecuteShellCommand,
-		      (XtPointer)&(dlShellCommand->command[i]));
-		  /* Set the displayInfo as the button's userData */
-		    XtVaSetValues(dlElement->widget,
-		      XmNuserData,(XtPointer)displayInfo,
-		      NULL);
-		    break;
-		}
-	    }
-	}
-      /* Add handlers */
-	addCommonHandlers(dlElement->widget, displayInfo);
-	XtManageChild(dlElement->widget);
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        controllerCreate(displayInfo, dlElement, "", False);
+        dlElement->updateType = WIDGET;
     } else {
-      /* Make the widget */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNforeground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->clr]); nargs++;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->bclr]); nargs++;
-	XtSetArg(args[nargs],XmNhighlightThickness,0); nargs++;
-	XtSetArg(args[nargs],XmNwidth,dlShellCommand->object.width); nargs++;
-	XtSetArg(args[nargs],XmNheight,dlShellCommand->object.height); nargs++;
-	XtSetArg(args[nargs],XmNmarginHeight,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(args[nargs],XmNresizeHeight,(Boolean)FALSE); nargs++;
-	XtSetArg(args[nargs],XmNresizeWidth,(Boolean)FALSE); nargs++;
-	XtSetArg(args[nargs],XmNspacing,0); nargs++;
-	XtSetArg(args[nargs],XmNx,(Position)dlShellCommand->object.x); nargs++;
-	XtSetArg(args[nargs],XmNy,(Position)dlShellCommand->object.y); nargs++;
-	localMenuBar =
-	  XmCreateMenuBar(displayInfo->drawingArea,"shellCommandMenuBar",
-	    args,nargs);
-	dlElement->widget = localMenuBar;
-
-      /* Add handlers */
-	addCommonHandlers(dlElement->widget, displayInfo);
-	XtManageChild(dlElement->widget);
-
-#if EXPLICITLY_OVERWRITE_CDE_COLORS
-      /* Color menu bar explicitly to avoid CDE interference */
-	colorMenuBar(localMenuBar,
-	  (Pixel)displayInfo->colormap[dlShellCommand->clr],
-	  (Pixel)displayInfo->colormap[dlShellCommand->bclr]);
-#endif
-
-      /* Create the pulldown menu */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNforeground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->clr]); nargs++;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->bclr]); nargs++;
-#if 0
-	XtSetArg(args[nargs], XmNtearOffModel, XmTEAR_OFF_DISABLED); nargs++;
-#endif
-	shellCommandPulldownMenu = XmCreatePulldownMenu(
-	  localMenuBar,"shellCommandPulldownMenu",args,nargs);
-      /* Make the tear off colors right */
-	tearOff = XmGetTearOffControl(shellCommandPulldownMenu);
-	if(tearOff) {
-	    XtVaSetValues(tearOff,
-	      XmNforeground,(Pixel)displayInfo->colormap[dlShellCommand->clr],
-	      XmNbackground,(Pixel)displayInfo->colormap[dlShellCommand->bclr],
-	      NULL);
-	}
-
-      /* Create the pixmap */
-	if(dlShellCommand->label[0] == '\0') {
-	    label=NULL;
-	    index=0;
-	    icon=1;
-	    pixmapW=pixmapH;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else if(dlShellCommand->label[0] == '-') {
-	    int usedWidth;
-
-	    label=dlShellCommand->label+1;
-	    index=messageButtonFontListIndex(dlShellCommand->object.height);
-	    icon=0;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=MAX(usedWidth,1);
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else {
-	    int usedWidth;
-
-	    label=dlShellCommand->label;
-	    index=messageButtonFontListIndex(dlShellCommand->object.height);
-	    icon=1;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=pixmapH+usedWidth;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	}
-      /* Draw the pixmap */
-	renderShellCommandPixmap(display,pixmap,
-	  displayInfo->colormap[dlShellCommand->clr],
-	  displayInfo->colormap[dlShellCommand->bclr],
-	  pixmapW, pixmapH, fontTable[index], icon, label);
-      /* Create a cascade button */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNforeground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->clr]); nargs++;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlShellCommand->bclr]); nargs++;
-	XtSetArg(args[nargs],XmNhighlightThickness,0); nargs++;
-	XtSetArg(args[nargs],XmNwidth,dlShellCommand->object.width); nargs++;
-	XtSetArg(args[nargs],XmNheight,dlShellCommand->object.height); nargs++;
-	XtSetArg(args[nargs],XmNmarginHeight,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(args[nargs],XmNrecomputeSize,(Boolean)False); nargs++;
-	XtSetArg(args[nargs],XmNlabelPixmap,pixmap); nargs++;
-	XtSetArg(args[nargs],XmNlabelType,XmPIXMAP); nargs++;
-	XtSetArg(args[nargs],XmNsubMenuId,shellCommandPulldownMenu); nargs++;
-	XtCreateManagedWidget("shellCommandMenuLabel",
-	  xmCascadeButtonGadgetClass,
-	  localMenuBar, args, nargs);
-
-	for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	    if(strlen(dlShellCommand->command[i].command) > (size_t)0) {
-		xmString =
-		  XmStringCreateLocalized(dlShellCommand->command[i].label);
-		nargs = 0;
-		XtSetArg(args[nargs],XmNforeground,(Pixel)
-		  displayInfo->colormap[dlShellCommand->clr]); nargs++;
-		XtSetArg(args[nargs],XmNbackground,(Pixel)
-		  displayInfo->colormap[dlShellCommand->bclr]); nargs++;
-		XtSetArg(args[nargs], XmNlabelString,xmString); nargs++;
-	      /* Set the displayInfo as the button's userData */
-		XtSetArg(args[nargs], XmNuserData,(XtPointer)displayInfo); nargs++;
-		shellCommandMenuButton =
-		  XtCreateManagedWidget("shellCommandButton",
-		  xmPushButtonWidgetClass, shellCommandPulldownMenu, args, nargs);
-		XtAddCallback(shellCommandMenuButton,XmNactivateCallback,
-		  (XtCallbackProc)dmExecuteShellCommand,
-		  (XtPointer)&(dlShellCommand->command[i]));
-		XmStringFree(xmString);
-	    }
-	}
+        dlElement->updateType = STATIC_GRAPHIC;
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlShellCommand(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-#if DEBUG_REDRAW
-    Widget widget = dlElement->widget;
-
-    print("hideDlShellCommand: %x hidden=%s widget=%x managed=%s\n",
-      dlElement,dlElement->hidden?"Yes":"No",
-      widget,
-      widget?(XtIsManaged(widget)?"Yes":"No"):"NR");
-#endif
-
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
-#if DEBUG_REDRAW
-    print("                    %x hidden=%s widget=%x managed=%s\n",
-      dlElement,dlElement->hidden?"Yes":"No",
-      widget,
-      widget?(XtIsManaged(widget)?"Yes":"No"):"NR");
-#endif
 }
 
-static void createDlShellCommandEntry(DlShellCommandEntry *shellCommand,
-  int cmdNumber)
+static int shellCommandCountCommands(DlShellCommand *sc)
 {
-  /* Structure copy */
-    *shellCommand = globalResourceBundle.cmdData[cmdNumber];
+    int i, n = 0;
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        if(sc->command[i].label[0]) n++;
+    }
+    return n;
+}
 
+typedef struct {
+    DisplayInfo *di;
+    GtkWidget   *win;
+    GtkWidget   *entry;
+} ShellCommandPrompt;
+
+static void shellCommandParseAndExec(DisplayInfo *di, const char *cmd);
+
+static void shellCommandPromptOk(GtkButton *button, gpointer user_data)
+{
+    ShellCommandPrompt *ctx = (ShellCommandPrompt *)user_data;
+    DisplayInfo *di;
+    GtkWidget *win;
+    char *text;
+
+    UNREFERENCED(button);
+    if(!ctx) return;
+    di = ctx->di;
+    win = ctx->win;
+    text = g_strdup(gtk_editable_get_text(GTK_EDITABLE(ctx->entry)));
+    gtk_window_destroy(GTK_WINDOW(win));
+    if(di && text && *text) shellCommandParseAndExec(di, text);
+    g_free(text);
+}
+
+static void shellCommandPromptCancel(GtkButton *button, gpointer user_data)
+{
+    ShellCommandPrompt *ctx = (ShellCommandPrompt *)user_data;
+    UNREFERENCED(button);
+    if(ctx && ctx->win) gtk_window_destroy(GTK_WINDOW(ctx->win));
+}
+
+static void shellCommandShowPrompt(DisplayInfo *di, const char *command)
+{
+    ShellCommandPrompt *ctx;
+    GtkWidget *win, *box, *label, *entry, *btnBox, *cancel, *ok;
+
+    if(!di) return;
+    ctx = (ShellCommandPrompt *)calloc(1, sizeof(*ctx));
+    if(!ctx) return;
+    win = medmGtkCreateUtilityWindow("Command");
+    ctx->di = di;
+    ctx->win = win;
+    g_object_set_data_full(G_OBJECT(win), "medm-shell-command-prompt",
+                           ctx, free);
+    if(di->shell && GTK_IS_WINDOW(di->shell)) {
+        gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(di->shell));
+    }
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 10);
+    gtk_widget_set_margin_end(box, 10);
+    gtk_widget_set_margin_top(box, 10);
+    gtk_widget_set_margin_bottom(box, 10);
+    label = gtk_label_new("Command:");
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_box_append(GTK_BOX(box), label);
+    entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(entry), command ? command : "");
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_box_append(GTK_BOX(box), entry);
+    ctx->entry = entry;
+    btnBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(btnBox, GTK_ALIGN_END);
+    cancel = gtk_button_new_with_label("Cancel");
+    ok = gtk_button_new_with_label("OK");
+    gtk_box_append(GTK_BOX(btnBox), cancel);
+    gtk_box_append(GTK_BOX(btnBox), ok);
+    gtk_box_append(GTK_BOX(box), btnBox);
+    g_signal_connect(cancel, "clicked",
+                     G_CALLBACK(shellCommandPromptCancel), ctx);
+    g_signal_connect(ok, "clicked",
+                     G_CALLBACK(shellCommandPromptOk), ctx);
+    g_signal_connect(entry, "activate",
+                     G_CALLBACK(shellCommandPromptOk), ctx);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+typedef struct {
+    DisplayInfo *di;
+    char cmd[1024];
+    int clen;
+    int pos;
+    char command[1024];
+    int ic;
+} ShellExecCtx;
+
+static void shellExecResume(ShellExecCtx *ctx);
+
+static void shellPvPickCallback(DisplayInfo *di, DlElement *el,
+                                const char *pvNames, void *user)
+{
+    ShellExecCtx *ctx = (ShellExecCtx *)user;
+    int len;
+
+    UNREFERENCED(di);
+    if(!ctx) return;
+    if(!el || !pvNames || !*pvNames) {
+        /* Original getPvInfoFromDisplay returns NULL and parseAndExecCommand
+           aborts without executing the command. */
+        free(ctx);
+        return;
+    }
+    len = (int)strlen(pvNames);
+    if(ctx->ic + len >= 1023) {
+        medmPostMsg(1, "parseAndExecCommand: Command is too long\n");
+        free(ctx);
+        return;
+    }
+    memcpy(ctx->command + ctx->ic, pvNames, (size_t)len);
+    ctx->ic += len;
+    ctx->pos += 2; /* skip &P */
+    shellExecResume(ctx);
+}
+
+static void shellExecResume(ShellExecCtx *ctx)
+{
+    DisplayInfo *di;
+    const char *cmd;
+    char temp[80];
+
+    if(!ctx) return;
+    di = ctx->di;
+    if(!di) {
+        free(ctx);
+        return;
+    }
+    cmd = ctx->cmd;
+    while(ctx->pos < ctx->clen) {
+        int i = ctx->pos;
+        char next;
+        if(ctx->ic >= 1023) {
+            medmPostMsg(1, "parseAndExecCommand: Command is too long\n");
+            free(ctx);
+            return;
+        }
+        if(cmd[i] != '&') {
+            ctx->command[ctx->ic++] = cmd[i];
+            ctx->pos++;
+            continue;
+        }
+        next = (i + 1 < ctx->clen) ? cmd[i + 1] : '\0';
+        switch(next) {
+        case 'P':
+            if(!medmGtkStartPvPickEx(di, shellPvPickCallback, ctx)) {
+                free(ctx);
+            }
+            return;
+        case 'A': {
+            const char *name = (di->dlFile && di->dlFile->name[0]) ?
+                di->dlFile->name : "";
+            int len = (int)strlen(name);
+            if(ctx->ic + len >= 1023) {
+                medmPostMsg(1, "parseAndExecCommand: Command is too long\n");
+                free(ctx);
+                return;
+            }
+            memcpy(ctx->command + ctx->ic, name, (size_t)len);
+            ctx->ic += len;
+            ctx->pos += 2;
+            break;
+        }
+        case 'T': {
+            const char *name = (di->dlFile && di->dlFile->name[0]) ?
+                di->dlFile->name : "";
+            const char *title = name;
+            int len;
+            while(*name) {
+                if(*name == MEDM_DIR_DELIMITER_CHAR) title = name + 1;
+                name++;
+            }
+            len = (int)strlen(title);
+            if(ctx->ic + len >= 1023) {
+                medmPostMsg(1, "parseAndExecCommand: Command is too long\n");
+                free(ctx);
+                return;
+            }
+            memcpy(ctx->command + ctx->ic, title, (size_t)len);
+            ctx->ic += len;
+            ctx->pos += 2;
+            break;
+        }
+        case 'X': {
+            unsigned long xid = medmGtkGetWindowXid(di);
+            int len;
+            if(!xid) {
+                medmPostMsg(1,
+                    "parseAndExecCommand: Cannot find window id\n");
+                free(ctx);
+                return;
+            }
+            snprintf(temp, sizeof(temp), "%lu", xid);
+            len = (int)strlen(temp);
+            if(ctx->ic + len >= 1023) {
+                medmPostMsg(1, "parseAndExecCommand: Command is too long\n");
+                free(ctx);
+                return;
+            }
+            memcpy(ctx->command + ctx->ic, temp, (size_t)len);
+            ctx->ic += len;
+            ctx->pos += 2;
+            break;
+        }
+        case '?':
+            ctx->command[ctx->ic++] = '&';
+            ctx->command[ctx->ic] = '\0';
+            shellCommandShowPrompt(di, ctx->command);
+            free(ctx);
+            return;
+        default:
+            ctx->command[ctx->ic++] = '&';
+            ctx->pos++;
+            break;
+        }
+    }
+    ctx->command[ctx->ic] = '\0';
+    if(*ctx->command && system(ctx->command) == -1) {
+        medmPostMsg(1, "shellCommand: Failed to execute \"%s\"\n",
+                    ctx->command);
+    }
+    free(ctx);
+}
+
+static void shellCommandParseAndExec(DisplayInfo *di, const char *cmd)
+{
+    ShellExecCtx *ctx;
+
+    if(!di || !cmd) return;
+    ctx = (ShellExecCtx *)calloc(1, sizeof(ShellExecCtx));
+    if(!ctx) return;
+    ctx->di = di;
+    g_strlcpy(ctx->cmd, cmd, sizeof(ctx->cmd));
+    ctx->clen = (int)strlen(ctx->cmd);
+    ctx->pos = 0;
+    ctx->ic = 0;
+    shellExecResume(ctx);
+}
+
+/* Exposed command runner used by the MEDM_EXEC_LIST execute submenu. */
+void parseAndExecCommand(DisplayInfo *displayInfo, char *cmd)
+{
+    shellCommandParseAndExec(displayInfo, cmd);
+}
+
+static void shellCommandRunIndex(DisplayInfo *di, DlElement *el, int index)
+{
+    DlShellCommand *sc;
+    char cmd[1024];
+    char *prompt;
+
+    if(!di || !el || el->type != DL_ShellCommand) return;
+    if(index < 0 || index >= MAX_SHELL_COMMANDS) return;
+    sc = el->structure.shellCommand;
+    if(!sc->command[index].command[0]) return;
+    if(sc->command[index].args[0]) {
+        snprintf(cmd, sizeof(cmd), "%s %s",
+                 sc->command[index].command, sc->command[index].args);
+    } else {
+        snprintf(cmd, sizeof(cmd), "%s", sc->command[index].command);
+    }
+    prompt = strchr(cmd, SHELL_CMD_PROMPT_CHAR);
+    if(prompt) {
+        *prompt = '\0';
+        if(strlen(cmd) + 1 < sizeof(cmd)) strcat(cmd, "&");
+        shellCommandShowPrompt(di, cmd);
+        return;
+    }
+    shellCommandParseAndExec(di, cmd);
+}
+
+void shellCommandRelease(DisplayInfo *di, DlElement *el,
+                                double x, double y)
+{
+    DlShellCommand *sc = el->structure.shellCommand;
+    MedmController *pc = controllerGet(el);
+    DlObject *obj = &sc->object;
+
+    if(pc) pc->pressed = False;
+    if(di) medmRequestRedraw(di);
+    if(shellCommandCountCommands(sc) > 1) return;
+    if(x < obj->x || x >= obj->x + (double)obj->width ||
+       y < obj->y || y >= obj->y + (double)obj->height) {
+        return;
+    }
+    for(int i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        if(sc->command[i].label[0]) {
+            shellCommandRunIndex(di, el, i);
+            return;
+        }
+    }
+}
+
+static void shellCommandActionActivated(GSimpleAction *action,
+                                        GVariant *parameter,
+                                        gpointer user_data)
+{
+    DlElement *el = (DlElement *)user_data;
+    MedmController *pc = controllerGet(el);
+    int index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(action),
+                                                  "medm-index"));
+    DisplayInfo *di = (pc && pc->displayInfo) ? pc->displayInfo : currentDisplayInfo;
+
+    UNREFERENCED(parameter);
+    if(di) shellCommandRunIndex(di, el, index);
+}
+
+void shellCommandPress(DisplayInfo *di, DlElement *el)
+{
+    DlShellCommand *sc = el->structure.shellCommand;
+    MedmController *pc = controllerGet(el);
+    int n = shellCommandCountCommands(sc);
+
+    if(pc) pc->pressed = True;
+    if(di) medmRequestRedraw(di);
+    if(n > 1 && di && di->drawingArea) {
+        const char *labels[MAX_SHELL_COMMANDS];
+        int indices[MAX_SHELL_COMMANDS];
+        int i, k = 0;
+        for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+            if(sc->command[i].command[0]) {
+                indices[k] = i;
+                labels[k] = sc->command[i].label;
+                k++;
+            }
+        }
+        if(k > 0) {
+            createNativeMenuPopover(di, el, labels, indices, k,
+                sc->object.x, sc->object.y,
+                sc->object.width, sc->object.height,
+                G_CALLBACK(shellCommandActionActivated));
+        }
+    }
+}
+
+static void shellCommandGetValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlShellCommand *dlSC = p->structure.shellCommand;
+    medmGetValues(pRCB,
+      X_RC,          &(dlSC->object.x),
+      Y_RC,          &(dlSC->object.y),
+      WIDTH_RC,      &(dlSC->object.width),
+      HEIGHT_RC,     &(dlSC->object.height),
+      CLR_RC,        &(dlSC->clr),
+      BCLR_RC,       &(dlSC->bclr),
+      RD_LABEL_RC,   &(dlSC->label),
+      SHELLDATA_RC,  dlSC->command,
+      -1);
+}
+
+static void shellCommandInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlShellCommand *dlSC = p->structure.shellCommand;
+    medmGetValues(pRCB,
+      CLR_RC,        &(dlSC->clr),
+      BCLR_RC,       &(dlSC->bclr),
+      RD_LABEL_RC,   &(dlSC->label),
+      SHELLDATA_RC,  dlSC->command,
+      -1);
+}
+
+static void shellCommandSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlShellCommand *dlSC = p->structure.shellCommand;
+    medmGetValues(pRCB, BCLR_RC, &(dlSC->bclr), -1);
+}
+
+static void shellCommandSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlShellCommand *dlSC = p->structure.shellCommand;
+    medmGetValues(pRCB, CLR_RC, &(dlSC->clr), -1);
 }
 
 DlElement *createDlShellCommand(DlElement *p)
 {
-    DlShellCommand *dlShellCommand;
+    DlShellCommand *dlSC;
     DlElement *dlElement;
-    int cmdNumber;
 
-    dlShellCommand = (DlShellCommand *)malloc(sizeof(DlShellCommand));
-    if(!dlShellCommand) return 0;
+    dlSC = (DlShellCommand *)malloc(sizeof(DlShellCommand));
+    if(!dlSC) return 0;
     if(p) {
-	*dlShellCommand = *p->structure.shellCommand;
+	*dlSC = *(p->structure.shellCommand);
     } else {
-	objectAttributeInit(&(dlShellCommand->object));
-	for(cmdNumber = 0; cmdNumber < MAX_SHELL_COMMANDS; cmdNumber++)
-	  createDlShellCommandEntry(
-	    &(dlShellCommand->command[cmdNumber]),
-	    cmdNumber );
-	dlShellCommand->clr = globalResourceBundle.clr;
-	dlShellCommand->bclr = globalResourceBundle.bclr;
-	dlShellCommand->label[0] = '\0';
+	int i;
+	objectAttributeInit(&(dlSC->object));
+	dlSC->clr = 14;
+	dlSC->bclr = 3;
+	dlSC->label[0] = '\0';
+	for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+	    dlSC->command[i].label[0] = '\0';
+	    dlSC->command[i].command[0] = '\0';
+	    dlSC->command[i].args[0] = '\0';
+	}
     }
-
     if(!(dlElement = createDlElement(DL_ShellCommand,
-      (XtPointer)      dlShellCommand,
-      &shellCommandDlDispatchTable))) {
-	free(dlShellCommand);
+      (XtPointer)dlSC, &shellCommandDlDispatchTable))) {
+	free(dlSC);
     }
-
     return(dlElement);
 }
 
-void parseShellCommandEntry(DisplayInfo *displayInfo,
-  DlShellCommandEntry *shellCommand)
+void writeDlShellCommandEntry(FILE *stream, DlShellCommandEntry *entry,
+                              int index, int level)
 {
-    char token[MAX_TOKEN_LENGTH];
-    TOKEN tokenType;
-    int nestingLevel = 0;
+    int i;
+    char indent[16];
+    for(i = 0; i < level; i++) indent[i] = '\t';
+    indent[i] = '\0';
+    fprintf(stream,"\n%scommand[%d] {",indent,index);
+    if(entry->label[0])
+      fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
+    if(entry->command[0])
+      fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->command);
+    if(entry->args[0])
+      fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
+    fprintf(stream,"\n%s}",indent);
+}
 
-    do {
-        switch( (tokenType=getToken(displayInfo,token)) ) {
-	case T_WORD:
-	    if(!strcmp(token,"label")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(shellCommand->label,token);
-	    } else if(!strcmp(token,"name")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(shellCommand->command,token);
-	    } else if(!strcmp(token,"args")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(shellCommand->args,token);
-	    }
-	    break;
-	case T_LEFT_BRACE:
-	    nestingLevel++;
-	    break;
-	case T_RIGHT_BRACE:
-	    nestingLevel--;
-	    break;
-	default:
-	    break;
+void writeDlShellCommand(FILE *stream, DlElement *dlElement, int level)
+{
+    int i;
+    char indent[16];
+    DlShellCommand *dlSC = dlElement->structure.shellCommand;
+    for(i = 0; i < level; i++) indent[i] = '\t';
+    indent[i] = '\0';
+    fprintf(stream,"\n%sshell command {",indent);
+    writeDlObject(stream,&(dlSC->object),level+1);
+    fprintf(stream,"\n%s\tclr=%d",indent,dlSC->clr);
+    fprintf(stream,"\n%s\tbclr=%d",indent,dlSC->bclr);
+    if(dlSC->label[0])
+      fprintf(stream,"\n%s\tlabel=\"%s\"",indent,dlSC->label);
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        if(dlSC->command[i].command[0] || dlSC->command[i].label[0]) {
+            writeDlShellCommandEntry(stream,&dlSC->command[i],i,level+1);
         }
-    } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
-      && (tokenType != T_EOF) );
+    }
+    fprintf(stream,"\n%s}",indent);
 }
 
 DlElement *parseShellCommand(DisplayInfo *displayInfo)
@@ -480,40 +610,55 @@ DlElement *parseShellCommand(DisplayInfo *displayInfo)
     char token[MAX_TOKEN_LENGTH];
     TOKEN tokenType;
     int nestingLevel = 0;
-    DlShellCommand *dlShellCommand = 0;
+    DlShellCommand *dlSC;
     DlElement *dlElement = createDlShellCommand(NULL);
-    int cmdNumber;
-    int rc;
 
     if(!dlElement) return 0;
-    dlShellCommand = dlElement->structure.shellCommand;
+    dlSC = dlElement->structure.shellCommand;
     do {
-        switch( (tokenType=getToken(displayInfo,token)) ) {
+	switch( (tokenType=getToken(displayInfo,token)) ) {
 	case T_WORD:
-	    if(!strcmp(token,"object")) {
-		parseObject(displayInfo,&(dlShellCommand->object));
-	    } else if(!strncmp(token,"command",7)) {
-	      /* Get the command number */
-		cmdNumber=MAX_SHELL_COMMANDS-1;
-		rc=sscanf(token,"command[%d]",&cmdNumber);
-		if(rc == 0 || rc == EOF || cmdNumber < 0 ||
-		  cmdNumber > MAX_SHELL_COMMANDS-1) {
-		    cmdNumber=MAX_SHELL_COMMANDS-1;
-		}
-		parseShellCommandEntry(displayInfo,
-		  &(dlShellCommand->command[cmdNumber]) );
-	    } else if(!strcmp(token,"clr")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		dlShellCommand->clr = atoi(token) % DL_MAX_COLORS;
+	    if(!strcmp(token,"object"))
+	      parseObject(displayInfo,&(dlSC->object));
+	    else if(!strcmp(token,"clr")) {
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		dlSC->clr = atoi(token) % DL_MAX_COLORS;
 	    } else if(!strcmp(token,"bclr")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		dlShellCommand->bclr = atoi(token) % DL_MAX_COLORS;
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		dlSC->bclr = atoi(token) % DL_MAX_COLORS;
 	    } else if(!strcmp(token,"label")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(dlShellCommand->label,token);
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		strcpy(dlSC->label, token);
+	    } else {
+		int idx = -1;
+		if(sscanf(token, "command[%d]", &idx) == 1 &&
+		   idx >= 0 && idx < MAX_SHELL_COMMANDS) {
+		    int nlevel = 0;
+		    do {
+			tokenType = getToken(displayInfo, token);
+			if(tokenType == T_WORD) {
+			    if(!strcmp(token,"label")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlSC->command[idx].label, token);
+			    } else if(!strcmp(token,"command") ||
+                                      !strcmp(token,"name")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlSC->command[idx].command, token);
+			    } else if(!strcmp(token,"args")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlSC->command[idx].args, token);
+			    }
+			} else if(tokenType == T_LEFT_BRACE) {
+			    nlevel++;
+			} else if(tokenType == T_RIGHT_BRACE) {
+			    nlevel--;
+			}
+		    } while(nlevel > 0 && tokenType != T_EOF);
+                    if(tokenType == T_RIGHT_BRACE) tokenType = T_WORD;
+		}
 	    }
 	    break;
 	case T_EQUAL:
@@ -526,454 +671,232 @@ DlElement *parseShellCommand(DisplayInfo *displayInfo)
 	    break;
 	default:
 	    break;
-        }
+	}
     } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
       && (tokenType != T_EOF) );
-
     return dlElement;
 }
 
-void writeDlShellCommandEntry(
-  FILE *stream,
-  DlShellCommandEntry *entry,
-  int index,
-  int level)
+
+
+/* ==== Shell Command Data dialog (from medmDataDialogsGtk.c) ==== */
+#include "medm.h"
+
+typedef struct {
+    DisplayInfo *di;
+    DlElement *el;
+    GtkWidget *win;
+    GtkWidget *entries[MAX_SHELL_COMMANDS][3];
+} MedmShellDataDialog;
+
+static void medmDataDialogDestroy(GtkButton *button, gpointer user_data)
 {
-    char indent[16];
-
-    memset(indent,'\t',level);
-    indent[level] = '\0';
-
-    fprintf(stream,"\n%scommand[%d] {",indent,index);
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    if(MedmUseNewFileFormat) {
-#endif
-	if(entry->label[0] != '\0')
-	  fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
-	if(entry->command[0] != '\0')
-	  fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->command);
-	if(entry->args[0] != '\0')
-	  fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    } else {
-	fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
-	fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->command);
-	fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
-    }
-#endif
-    fprintf(stream,"\n%s}",indent);
+    UNREFERENCED(button);
+    if(user_data) gtk_window_destroy(GTK_WINDOW(user_data));
 }
 
-void writeDlShellCommand(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+static gboolean medmDataDialogCloseRequest(GtkWindow *window, gpointer data)
 {
+    UNREFERENCED(data);
+    gtk_window_destroy(window);
+    return TRUE;
+}
+
+static GtkWidget *medmDataDialogMakeWindow(const char *title,
+                                           DisplayInfo *di,
+                                           GtkWidget **scrolled_out,
+                                           GtkWidget **footer_out,
+                                           int defaultW, int defaultH)
+{
+    GtkWidget *win, *outer, *scroll, *footer;
+
+    win = medmGtkCreateUtilityWindow(title);
+    gtk_window_set_transient_for(GTK_WINDOW(win),
+        (di && di->shell && GTK_IS_WINDOW(di->shell)) ?
+            GTK_WINDOW(di->shell) : NULL);
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(win), defaultW, defaultH);
+    gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
+    outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(outer, 8);
+    gtk_widget_set_margin_end(outer, 8);
+    gtk_widget_set_margin_top(outer, 8);
+    gtk_widget_set_margin_bottom(outer, 8);
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_box_append(GTK_BOX(outer), scroll);
+    footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(footer, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(outer), footer);
+    gtk_window_set_child(GTK_WINDOW(win), outer);
+    *scrolled_out = scroll;
+    *footer_out = footer;
+    return win;
+}
+
+static void dataDialogUndoRefresh(DisplayInfo *di, void *userData)
+{
+    medmUndoRefreshElement(di, userData);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shell Command Data                                                 */
+/* ------------------------------------------------------------------ */
+static void medmShellDataApply(GtkButton *button, gpointer user_data)
+{
+    MedmShellDataDialog *ctx = (MedmShellDataDialog *)user_data;
+    DlShellCommandEntry updated[MAX_SHELL_COMMANDS];
+    DlShellCommandEntry oldMain[MAX_SHELL_COMMANDS];
+    DlShellCommandEntry oldBundle[MAX_SHELL_COMMANDS];
+    DlShellCommand *sc;
+    MedmUndoPatchBuilder *undo = NULL;
     int i;
-    char indent[16];
-    DlShellCommand *dlShellCommand = dlElement->structure.shellCommand;
+    Boolean changed = False;
 
-    memset(indent,'\t',level);
-    indent[level] = '\0';
-
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    if(MedmUseNewFileFormat) {
-#endif
-	fprintf(stream,"\n%s\"shell command\" {",indent);
-	writeDlObject(stream,&(dlShellCommand->object),level+1);
-	for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	    if((dlShellCommand->command[i].label[0] != '\0') ||
-	      (dlShellCommand->command[i].command[0] != '\0') ||
-	      (dlShellCommand->command[i].args[0] != '\0')) {
-		writeDlShellCommandEntry(stream,
-		  &(dlShellCommand->command[i]),i,level+1);
-	    }
-	}
-	fprintf(stream,"\n%s\tclr=%d",indent,dlShellCommand->clr);
-	fprintf(stream,"\n%s\tbclr=%d",indent,dlShellCommand->bclr);
-	if(dlShellCommand->label[0] != '\0')
-	  fprintf(stream,"\n%s\tlabel=\"%s\"",indent,dlShellCommand->label);
-	fprintf(stream,"\n%s}",indent);
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    } else {
-	fprintf(stream,"\n%s\"shell command\" {",indent);
-	writeDlObject(stream,&(dlShellCommand->object),level+1);
-	for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	    writeDlShellCommandEntry(stream,
-	      &(dlShellCommand->command[i]),i,level+1);
-	}
-	fprintf(stream,"\n%s\tclr=%d",indent,dlShellCommand->clr);
-	fprintf(stream,"\n%s\tbclr=%d",indent,dlShellCommand->bclr);
-	fprintf(stream,"\n%s}",indent);
+    UNREFERENCED(button);
+    if(!ctx || !ctx->di || !ctx->el) return;
+    sc = ctx->el->structure.shellCommand;
+    memcpy(updated, sc->command, sizeof(updated));
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        const char *text;
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][0]));
+        g_strlcpy(updated[i].label, text ? text : "",
+                  sizeof(updated[i].label));
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][1]));
+        g_strlcpy(updated[i].command, text ? text : "",
+                  sizeof(updated[i].command));
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][2]));
+        g_strlcpy(updated[i].args, text ? text : "",
+                  sizeof(updated[i].args));
     }
-#endif
-}
-
-static void shellCommandCb(Widget w, XtPointer client_data,
-  XtPointer cbs)
-{
-    char *command;
-    DisplayInfo *displayInfo;
-    XmSelectionBoxCallbackStruct *call_data =
-      (XmSelectionBoxCallbackStruct *) cbs;
-    Widget realParent = (Widget)client_data;
-    displayInfo = dmGetDisplayInfoFromWidget(realParent);
-
-    UNREFERENCED(w);
-
-    switch(call_data->reason) {
-    case XmCR_CANCEL:
-	XtUnmanageChild(displayInfo->shellCommandPromptD);
-	break;
-    case XmCR_OK:
-	XmStringGetLtoR(call_data->value,XmFONTLIST_DEFAULT_TAG,&command);
-      /* (MDA) NB: system() blocks! need to background (&) to not block */
-      /* KE: User has to do this as it is coded */
-	if(command && *command) {
-	    parseAndExecCommand(displayInfo,command);
-	    XtFree(command);
-	}
-	XtUnmanageChild(displayInfo->shellCommandPromptD);
-	break;
-    case XmCR_HELP:
-	callBrowser(medmHelpPath,"#ShellCommand");
-	break;
-    case XmCR_PROTOCOLS:
-	XtUnmanageChild(displayInfo->shellCommandPromptD);
-	break;
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        if(strcmp(updated[i].label, sc->command[i].label) ||
+           strcmp(updated[i].command, sc->command[i].command) ||
+           strcmp(updated[i].args, sc->command[i].args)) {
+            changed = True;
+            break;
+        }
     }
-}
-
-Widget createShellCommandPromptD(Widget parent)
-{
-    Arg args[6];
-    int nargs;
-    XmString title;
-    Widget prompt;
-
-    title = XmStringCreateLocalized("Command");
-    nargs = 0;
-    XtSetArg(args[nargs],XmNdialogTitle,title); nargs++;
-    XtSetArg(args[nargs],XmNdialogStyle,XmDIALOG_FULL_APPLICATION_MODAL); nargs++;
-    XtSetArg(args[nargs],XmNselectionLabelString,title); nargs++;
-    XtSetArg(args[nargs],XmNdeleteResponse,XmDO_NOTHING); nargs++;
-    XtSetArg(args[nargs],XmNautoUnmanage,False); nargs++;
-  /* update global for selection box widget access */
-    prompt = XmCreatePromptDialog(parent,
-      "shellCommandPromptD",args,nargs);
-    XmStringFree(title);
-
-    XtAddCallback(prompt, XmNcancelCallback,shellCommandCb,parent);
-    XtAddCallback(prompt,XmNokCallback,shellCommandCb,parent);
-    XtAddCallback(prompt,XmNhelpCallback,shellCommandCb,parent);
+    if(!changed) {
+        gtk_window_destroy(GTK_WINDOW(ctx->win));
+        return;
+    }
+    memcpy(oldMain, sc->command, sizeof(oldMain));
+    memcpy(oldBundle, globalResourceBundle.cmdData, sizeof(oldBundle));
+    undo = medmUndoPatchBuilderNew(ctx->di, dataDialogUndoRefresh, ctx->el);
+    if(undo) {
+        guint nSel = medmGtkGetSelectionCount(ctx->di);
+        guint j;
+        medmUndoPatchBuilderAdd(undo, sc->command, oldMain, updated,
+                                sizeof(updated));
+        medmUndoPatchBuilderAdd(undo, globalResourceBundle.cmdData,
+                                oldBundle, updated, sizeof(updated));
+        for(j = 0; j < nSel; j++) {
+            DlElement *sel = medmGtkGetSelectionElement(ctx->di, j);
+            if(sel && sel != ctx->el && sel->type == DL_ShellCommand) {
+                DlShellCommand *sc2 = sel->structure.shellCommand;
+                DlShellCommandEntry oldSel[MAX_SHELL_COMMANDS];
+                memcpy(oldSel, sc2->command, sizeof(oldSel));
+                medmUndoPatchBuilderAdd(undo, sc2->command, oldSel, updated,
+                                        sizeof(updated));
+            }
+        }
+    }
+    memcpy(sc->command, updated, sizeof(updated));
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        globalResourceBundle.cmdData[i] = updated[i];
+    }
     {
-      /* Modify the window manager menu "close" callback */
-      Atom wm_delete_window;
-      wm_delete_window = XmInternAtom(XtDisplay(parent),"WM_DELETE_WINDOW",False);
-      XmAddWMProtocolCallback(XtParent(prompt),wm_delete_window,shellCommandCb,parent);
+        guint nSel = medmGtkGetSelectionCount(ctx->di);
+        guint j;
+        for(j = 0; j < nSel; j++) {
+            DlElement *sel = medmGtkGetSelectionElement(ctx->di, j);
+            if(sel && sel != ctx->el && sel->type == DL_ShellCommand) {
+                DlShellCommand *sc2 = sel->structure.shellCommand;
+                memcpy(sc2->command, updated, sizeof(updated));
+                if(sel->run && sel->run->execute) {
+                    sel->run->execute(ctx->di, sel);
+                }
+            }
+        }
     }
-    return (prompt);
-}
-
-void dmExecuteShellCommand(Widget w, DlShellCommandEntry *commandEntry,
-  XmPushButtonCallbackStruct *cbs)
-{
-    XmString xmString;
-    DisplayInfo *displayInfo;
-    XtPointer userData;
-    int cmdLength, argsLength;
-    char shellCommand[2*MAX_TOKEN_LENGTH];
-    char *promptPosition;
-
-    UNREFERENCED(cbs);
-
-  /* Return if command is empty */
-    cmdLength = strlen(commandEntry->command);
-    if(cmdLength < 0) return;
-    argsLength = strlen(commandEntry->args);
-
-  /* Get the displayInfo from the userData */
-    XtVaGetValues(w,XmNuserData,&userData,NULL);
-    displayInfo = (DisplayInfo *)userData;
-    currentDisplayInfo = displayInfo;
-
-  /* Copy the command to shellCommand */
-    strcpy(shellCommand,commandEntry->command);
-
-  /* Concatenate the arguments */
-    if(argsLength > 0) {
-	strcat(shellCommand," ");
-	strcat(shellCommand,commandEntry->args);
+    if(undo) medmUndoPatchBuilderCommit(undo);
+    medmMarkDisplayBeingEdited(ctx->di);
+    if(ctx->el->run && ctx->el->run->execute) {
+        ctx->el->run->execute(ctx->di, ctx->el);
     }
+    medmRequestRedraw(ctx->di);
+    medmResourcePaletteRefresh();
+    gtk_window_destroy(GTK_WINDOW(ctx->win));
+}
 
-  /* Check for a prompt char */
-    promptPosition = strchr(shellCommand,SHELL_CMD_PROMPT_CHAR);
-    if(promptPosition == NULL) {
-      /* No  prompt character found */
-      /* (MDA) NB: system() blocks! need to background (&) to not block */
-      /* KE: User has to do this as it is coded */
-#if 0
-      /* KE: Isn't necessary */
-	performMacroSubstitutions(displayInfo,
-	  shellCommand,processedShellCommand,2*MAX_TOKEN_LENGTH);
-	if(strlen(processedShellCommand) > (size_t) 0)
-	  parseAndExecCommand(displayInfo,processedShellCommand);
-#else
-	  parseAndExecCommand(displayInfo,shellCommand);
-#endif
-    } else {
-      /* A prompt character found, replace it with NULL */
-	promptPosition = strchr(shellCommand,SHELL_CMD_PROMPT_CHAR);
-	*promptPosition = '\0';
+void medmShowShellCommandDataDialog(DisplayInfo *di, DlElement *el)
+{
+    MedmShellDataDialog *ctx;
+    GtkWidget *win, *scroll, *footer, *grid, *cancel, *apply;
+    static const char *headers[3] = { "Label", "Command", "Arguments" };
+    DlShellCommand *sc;
+    int i, c;
 
-      /* Add & to remind to run in background */
-	strcat(shellCommand,"&");
+    if(!di || !el || el->type != DL_ShellCommand) return;
+    sc = el->structure.shellCommand;
+    ctx = (MedmShellDataDialog *)calloc(1, sizeof(MedmShellDataDialog));
+    if(!ctx) return;
+    ctx->di = di;
+    ctx->el = el;
+    win = medmDataDialogMakeWindow("Shell Command Data", di,
+                                   &scroll, &footer, 722, 544);
+    ctx->win = win;
+    g_object_set_data_full(G_OBJECT(win), "medm-shell-data", ctx, free);
 
-      /* Create shell command prompt dialog if necessary */
-	if(displayInfo->shellCommandPromptD == (Widget)NULL) {
-	    displayInfo->shellCommandPromptD = createShellCommandPromptD(
-	      displayInfo->shell);
-	}
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 2);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 4);
+    gtk_widget_set_hexpand(grid, TRUE);
 
-      /* Set the command in the dialog */
-	xmString = XmStringCreateLocalized(shellCommand);
-	XtVaSetValues(displayInfo->shellCommandPromptD,XmNtextString,
-	  xmString,NULL);
-	XmStringFree(xmString);
-
-      /* Popup the prompt dialog, callback will do the rest */
-	XtManageChild(displayInfo->shellCommandPromptD);
+    for(c = 0; c < 3; c++) {
+        GtkWidget *label = gtk_label_new(headers[c]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+        gtk_grid_attach(GTK_GRID(grid), label, c + 1, 0, 1, 1);
     }
-}
+    for(i = 0; i < MAX_SHELL_COMMANDS; i++) {
+        char rowLabel[16];
+        GtkWidget *row;
+        GtkWidget *entry;
 
-static void shellCommandInheritValues(ResourceBundle *pRCB, DlElement *p) {
-    DlShellCommand *dlShellCommand = p->structure.shellCommand;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlShellCommand->clr),
-      BCLR_RC,       &(dlShellCommand->bclr),
-      -1);
-}
-
-static void shellCommandGetValues(ResourceBundle *pRCB, DlElement *p) {
-    DlShellCommand *dlShellCommand = p->structure.shellCommand;
-    medmGetValues(pRCB,
-      X_RC,          &(dlShellCommand->object.x),
-      Y_RC,          &(dlShellCommand->object.y),
-      WIDTH_RC,      &(dlShellCommand->object.width),
-      HEIGHT_RC,     &(dlShellCommand->object.height),
-      CLR_RC,        &(dlShellCommand->clr),
-      BCLR_RC,       &(dlShellCommand->bclr),
-      RD_LABEL_RC,   &(dlShellCommand->label),
-      SHELLDATA_RC,  &(dlShellCommand->command),
-      -1);
-}
-
-static void shellCommandSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlShellCommand *dlShellCommand = p->structure.shellCommand;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlShellCommand->bclr),
-      -1);
-}
-
-static void shellCommandSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlShellCommand *dlShellCommand = p->structure.shellCommand;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlShellCommand->clr),
-      -1);
-}
-
-static void shellCommandActivate(Widget w, XtPointer cd, XtPointer cb)
-{
-    DisplayInfo *cdi=currentDisplayInfo;
-    int buttonType = (intptr_t) cd;
-    String **newCells;
-    int i;
-
-    UNREFERENCED(w);
-    UNREFERENCED(cb);
-
-    switch(buttonType) {
-    case CMD_APPLY_BTN:
-      /* Commit changes in matrix to global matrix array data */
-	XbaeMatrixCommitEdit(cmdMatrix,False);
-	XtVaGetValues(cmdMatrix,XmNcells,&newCells,NULL);
-      /* Now update globalResourceBundle...*/
-	for (i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	    strcpy(globalResourceBundle.cmdData[i].label, newCells[i][0]);
-	    strcpy(globalResourceBundle.cmdData[i].command, newCells[i][1]);
-	    strcpy(globalResourceBundle.cmdData[i].args, newCells[i][2]);
-	}
-      /* and update the elements (since this level of "OK" is analogous
-       *	to changing text in a text field in the resource palette
-       *	(don't need to traverse the display list since these changes
-       *	 aren't visible at the first level)
-       */
-	if(cdi) {
-	    DlElement *dlElement = FirstDlElement(
-	      cdi->selectedDlElementList);
-	    unhighlightSelectedElements();
-	    while(dlElement) {
-	      /* KE: Changed = to == here */
-		if(dlElement->structure.element->type == DL_ShellCommand)
-		  updateElementFromGlobalResourceBundle(
-		    dlElement->structure.element);
-		dlElement = dlElement->next;
-	    }
-	}
-	medmMarkDisplayBeingEdited(cdi);
-	XtPopdown(shellCommandS);
-	break;
-    case CMD_CLOSE_BTN:
-	XtPopdown(shellCommandS);
-	break;
+        snprintf(rowLabel, sizeof(rowLabel), "%d", i + 1);
+        row = gtk_label_new(rowLabel);
+        gtk_widget_set_halign(row, GTK_ALIGN_END);
+        gtk_grid_attach(GTK_GRID(grid), row, 0, i + 1, 1, 1);
+        for(c = 0; c < 3; c++) {
+            entry = gtk_entry_new();
+            gtk_widget_set_hexpand(entry, TRUE);
+            gtk_editable_set_width_chars(GTK_EDITABLE(entry), 10);
+            gtk_widget_set_size_request(entry, 150, -1);
+            if(c == 0) gtk_editable_set_text(GTK_EDITABLE(entry),
+                                             sc->command[i].label);
+            else if(c == 1) gtk_editable_set_text(GTK_EDITABLE(entry),
+                                                  sc->command[i].command);
+            else gtk_editable_set_text(GTK_EDITABLE(entry),
+                                       sc->command[i].args);
+            gtk_grid_attach(GTK_GRID(grid), entry, c + 1, i + 1, 1, 1);
+            ctx->entries[i][c] = entry;
+        }
     }
-}
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
 
-/*
- * create shell command data dialog
- */
-Widget createShellCommandDataDialog(
-  Widget parent)
-{
-    Widget shell, applyButton, closeButton;
-    Dimension cWidth, cHeight, aWidth, aHeight;
-    Arg args[12];
-    XmString xmString;
-    int i, j, nargs;
-    static Boolean first = True;
+    cancel = gtk_button_new_with_label("Cancel");
+    apply = gtk_button_new_with_label("Apply");
+    gtk_box_append(GTK_BOX(footer), cancel);
+    gtk_box_append(GTK_BOX(footer), apply);
 
-
-  /* initialize those file-scoped globals */
-    if(first) {
-	first = False;
-	for (i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	    for (j = 0; j < 3; j++) cmdRows[i][j] = NULL;
-	    cmdCells[i] = &cmdRows[i][0];
-	}
-    }
-
-  /*
-   * now create the interface
-   *
-   *	       label | cmd | args
-   *	       -------------------
-   *	    1 |  A      B      C
-   *	    2 |
-   *	    3 |
-   *		     ...
-   *		 OK     CANCEL
-   */
-
-    nargs = 0;
-    XtSetArg(args[nargs],XmNautoUnmanage,False); nargs++;
-    XtSetArg(args[nargs],XmNmarginHeight,8); nargs++;
-    XtSetArg(args[nargs],XmNmarginWidth,8); nargs++;
-    cmdForm = XmCreateFormDialog(parent,"shellCommandDataF",args,nargs);
-    shell = XtParent(cmdForm);
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtitle,"Shell Command Data"); nargs++;
-#if OMIT_RESIZE_HANDLES
-    XtSetArg(args[nargs],XmNmwmDecorations,MWM_DECOR_ALL|MWM_DECOR_RESIZEH); nargs++;
-  /* KE: The following is necessary for Exceed, which turns off the
-     resize function with the handles.  It should not be necessary */
-    XtSetArg(args[nargs],XmNmwmFunctions, MWM_FUNC_ALL); nargs++;
-#endif
-    XtSetValues(shell,args,nargs);
-    XmAddWMProtocolCallback(shell,WM_DELETE_WINDOW,
-      shellCommandActivate,(XtPointer)CMD_CLOSE_BTN);
-    nargs = 0;
-    XtSetArg(args[nargs],XmNrows,MAX_SHELL_COMMANDS); nargs++;
-    XtSetArg(args[nargs],XmNcolumns,3); nargs++;
-    XtSetArg(args[nargs],XmNcolumnMaxLengths,cmdColumnMaxLengths); nargs++;
-    XtSetArg(args[nargs],XmNcolumnWidths,cmdColumnWidths); nargs++;
-    XtSetArg(args[nargs],XmNcolumnLabels,cmdColumnLabels); nargs++;
-    XtSetArg(args[nargs],XmNcolumnMaxLengths,cmdColumnMaxLengths); nargs++;
-    XtSetArg(args[nargs],XmNcolumnWidths,cmdColumnWidths); nargs++;
-    XtSetArg(args[nargs],XmNcolumnLabelAlignments,cmdColumnLabelAlignments); nargs++;
-    XtSetArg(args[nargs],XmNboldLabels,False); nargs++;
-    cmdMatrix = XtCreateManagedWidget("cmdMatrix",
-      xbaeMatrixWidgetClass,cmdForm,args,nargs);
-
-
-    xmString = XmStringCreateLocalized("Cancel");
-    nargs = 0;
-    XtSetArg(args[nargs],XmNlabelString,xmString); nargs++;
-    closeButton = XmCreatePushButton(cmdForm,"closeButton",args,nargs);
-    XtAddCallback(closeButton,XmNactivateCallback,
-      shellCommandActivate,(XtPointer)CMD_CLOSE_BTN);
-    XtManageChild(closeButton);
-    XmStringFree(xmString);
-
-    xmString = XmStringCreateLocalized("Apply");
-    nargs = 0;
-    XtSetArg(args[nargs],XmNlabelString,xmString); nargs++;
-    applyButton = XmCreatePushButton(cmdForm,"applyButton",args,nargs);
-    XtAddCallback(applyButton,XmNactivateCallback,
-      shellCommandActivate,(XtPointer)CMD_APPLY_BTN);
-    XtManageChild(applyButton);
-    XmStringFree(xmString);
-
-  /* make APPLY and CLOSE buttons same size */
-    XtVaGetValues(closeButton,XmNwidth,&cWidth,XmNheight,&cHeight,NULL);
-    XtVaGetValues(applyButton,XmNwidth,&aWidth,XmNheight,&aHeight,NULL);
-    XtVaSetValues(closeButton,XmNwidth,MAX(cWidth,aWidth),
-      XmNheight,MAX(cHeight,aHeight),NULL);
-
-  /* and make the APPLY button the default for the form */
-    XtVaSetValues(cmdForm,XmNdefaultButton,applyButton,NULL);
-
-  /*
-   * now do form layout
-   */
-
-  /* cmdMatrix */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNleftAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNrightAttachment,XmATTACH_FORM); nargs++;
-    XtSetValues(cmdMatrix,args,nargs);
-  /* apply */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_WIDGET); nargs++;
-    XtSetArg(args[nargs],XmNtopWidget,cmdMatrix); nargs++;
-    XtSetArg(args[nargs],XmNtopOffset,12); nargs++;
-    XtSetArg(args[nargs],XmNleftAttachment,XmATTACH_POSITION); nargs++;
-    XtSetArg(args[nargs],XmNleftPosition,30); nargs++;
-    XtSetArg(args[nargs],XmNbottomAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNbottomOffset,12); nargs++;
-    XtSetValues(applyButton,args,nargs);
-  /* close */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_WIDGET); nargs++;
-    XtSetArg(args[nargs],XmNtopWidget,cmdMatrix); nargs++;
-    XtSetArg(args[nargs],XmNtopOffset,12); nargs++;
-    XtSetArg(args[nargs],XmNrightAttachment,XmATTACH_POSITION); nargs++;
-    XtSetArg(args[nargs],XmNrightPosition,70); nargs++;
-    XtSetArg(args[nargs],XmNbottomAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNbottomOffset,12); nargs++;
-    XtSetValues(closeButton,args,nargs);
-
-    XtManageChild(cmdForm);
-
-    return shell;
-}
-
-/*
- * access function (for file-scoped globals, etc) to udpate the
- *	shell command data dialog with the values currently in
- *	globalResourceBundle
- */
-void updateShellCommandDataDialog()
-{
-    int i;
-
-    for (i = 0; i < MAX_SHELL_COMMANDS; i++) {
-	cmdRows[i][0] = globalResourceBundle.cmdData[i].label;
-	cmdRows[i][1] = globalResourceBundle.cmdData[i].command;
-	cmdRows[i][2] = globalResourceBundle.cmdData[i].args;
-    }
-    if(cmdMatrix != NULL) XtVaSetValues(cmdMatrix,XmNcells,cmdCells,NULL);
-
+    g_signal_connect(cancel, "clicked",
+                     G_CALLBACK(medmDataDialogDestroy), win);
+    g_signal_connect(apply, "clicked",
+                     G_CALLBACK(medmShellDataApply), ctx);
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(medmDataDialogCloseRequest), NULL);
+    gtk_window_present(GTK_WINDOW(win));
 }

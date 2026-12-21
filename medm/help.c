@@ -1,3 +1,4 @@
+/* ==== merged from medmMessageGtk.c ==== */
 /*************************************************************************\
 * Copyright (c) 2002 The University of Chicago, as Operator of Argonne
 * National Laboratory.
@@ -6,1295 +7,901 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
+/*
+ * GTK4 MEDM Message Window and message log buffer.
  *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_STATISTICS 0
-#define DEBUG_ERRORHANDLER 0
-
-#define MAX_ERRORS 25
-
-#define TIME_STRING_MAX 81
-#define EARLY_MESSAGE_SIZE 2048
-
-#define ERR_MSG_RAISE_BTN      0
-#define ERR_MSG_CLOSE_BTN      1
-#define ERR_MSG_CLEAR_BTN      2
-#define ERR_MSG_PRINT_BTN      3
-#define ERR_MSG_MAINWINDOW_BTN 4
-#define ERR_MSG_SEND_BTN       5
-#define ERR_MSG_HELP_BTN       6
-
-#define CASTUDY_INITIAL_UPDATE (XtPointer)1
-#define CASTUDY_REDRAW_ONLY    (XtPointer)2
-
-#define CASTUDYINTERVAL 5000
-#define MIN_SIGNIFICANT_TIME_INTERVAL .01
+ * medmPostMsg()/medmPrintf() messages are appended to an in-memory log and
+ * displayed in a reusable Message Window, matching the original Motif
+ * Message Window behavior (raise option, clear, print, close/hide).
+ */
 
 #include "medm.h"
 #include <time.h>
-#include <ctype.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>         /* system() */
 
-#include <Xm/Protocols.h>
+static GtkWidget *messageWindow = NULL;
+static GtkWidget *messageTextView = NULL;
+static GtkTextBuffer *messageBuffer = NULL;
+static GString *earlyMessageLog = NULL;
+static Boolean messageViewReady = FALSE;
+static Boolean messageInitialized = FALSE;
 
-#ifdef WIN32
-#include <process.h>
-#else
-#include <sys/types.h>
-#endif
+/* Mail dialog (singleton, modeled on errMsgSendS in legacy help.c). */
+static GtkWidget *messageMailWindow = NULL;
+static GtkWidget *messageMailToEntry = NULL;
+static GtkWidget *messageMailSubjectEntry = NULL;
+static GtkWidget *messageMailTextView = NULL;
+static GtkTextBuffer *messageMailBuffer = NULL;
 
-/* Function prototypes */
-
-static void displayHelpCallback(Widget shell, XtPointer client_data,
-  XtPointer call_data);
-static int saveEarlyMessage(char *msg);
-static void copyEarlyMessages(void);
-
-/* Global variables */
-
-static char *earlyMessages = NULL;
-static int earlyMessagesDone = 0;
-
-/* popen, pclose  may not be defined for strict ANSI */
-extern FILE *popen(const char *, const char *);
-extern int pclose(FILE *);
-
-static Widget errMsgText = NULL;
-static Widget errMsgSendSubjectText = NULL;
-static Widget errMsgSendToText = NULL;
-static Widget errMsgSendText = NULL;
-static XtIntervalId caStudyDlgTimeOutId = 0;
-
-void errMsgSendDlgCreateDlg();
-void errMsgSendDlgSendButtonCb(Widget w, XtPointer clientData, XtPointer callData);
-void errMsgSendDlgCloseButtonCb(Widget w, XtPointer clientData, XtPointer callData);
-void errMsgDlgCb(Widget w, XtPointer clientData, XtPointer callData);
-static void medmUpdateCAStudyDlg(XtPointer data, XtIntervalId *id);
-
-/* Global variables */
-
-static Widget raiseMessageWindowTB;
-
-void globalHelpCallback(Widget w, XtPointer cd, XtPointer cbs)
+static char *medmMessageHeader(Boolean cleared)
 {
-    int helpIndex = (intptr_t) cd;
+    char timeStampStr[128];
+    time_t now = time(NULL);
+    struct tm *tblock = localtime(&now);
 
-    UNREFERENCED(cbs);
+    timeStampStr[0] = '\0';
+    if(tblock) {
+        strftime(timeStampStr, sizeof(timeStampStr), STRFTIME_FORMAT, tblock);
+    }
+    return g_strdup_printf("%s at %s\nMEDM PID: %d\n",
+        cleared ? "Message Log cleared" : "Message Log started",
+        timeStampStr, (int)getpid());
+}
 
-    switch (helpIndex) {
-    case HELP_MAIN:
-	callBrowser(medmHelpPath,"#InitialLocations");
-	break;
+static void medmMessageAppendToView(const char *text)
+{
+    GtkTextIter iter;
+    GtkTextMark *mark;
+
+    if(!messageBuffer || !text || !*text) return;
+    gtk_text_buffer_get_end_iter(messageBuffer, &iter);
+    gtk_text_buffer_insert(messageBuffer, &iter, text, -1);
+    gtk_text_buffer_get_end_iter(messageBuffer, &iter);
+    mark = gtk_text_buffer_create_mark(messageBuffer, NULL, &iter, FALSE);
+    if(messageTextView && gtk_widget_get_visible(messageTextView)) {
+        gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(messageTextView),
+                                          mark);
+    }
+    gtk_text_buffer_delete_mark(messageBuffer, mark);
+}
+
+void medmMessageLogAppend(const char *text)
+{
+    if(!text || !*text) return;
+    if(messageViewReady && messageBuffer) {
+        medmMessageAppendToView(text);
+    } else {
+        if(!earlyMessageLog) earlyMessageLog = g_string_new(NULL);
+        g_string_append(earlyMessageLog, text);
     }
 }
 
-void errMsgDlgCb(Widget w, XtPointer clientData, XtPointer callData)
+void medmMessageLogClear(void)
 {
-    int button = (intptr_t)clientData;
+    char *header;
 
-    UNREFERENCED(callData);
+    if(earlyMessageLog) {
+        g_string_free(earlyMessageLog, TRUE);
+        earlyMessageLog = NULL;
+    }
+    messageInitialized = TRUE;
+    if(!messageBuffer) return;
+    gtk_text_buffer_set_text(messageBuffer, "", -1);
+    header = medmMessageHeader(True);
+    if(header) {
+        medmMessageAppendToView(header);
+        g_free(header);
+    }
+}
 
-    switch(button) {
-    case ERR_MSG_RAISE_BTN:
-	medmRaiseMessageWindow = XmToggleButtonGetState(raiseMessageWindowTB);
-	break;
-    case ERR_MSG_CLOSE_BTN:
-	if(errMsgS != NULL) {
-	    XtUnmanageChild(errMsgS);
-	}
-	break;
-    case ERR_MSG_CLEAR_BTN:
-	{
-	    time_t now;
-	    struct tm *tblock;
-	    char timeStampStr[TIME_STRING_MAX];
-	    XmTextPosition curpos = 0;
+/* ------------------------------------------------------------------ */
+/* Printing the message log                                           */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    char *text;
+    GPtrArray *lines;
+    int linesPerPage;
+} MedmMessagePrintJob;
 
-	    if(errMsgText == NULL) return;
+static void medmMessagePrintMetrics(GtkPrintContext *context,
+                                    double *pageW, double *pageH,
+                                    double *charW, double *lineH,
+                                    cairo_font_extents_t *fe)
+{
+    cairo_t *cr = gtk_print_context_get_cairo_context(context);
+    cairo_text_extents_t te;
 
-	  /* Clear the buffer */
-	    XmTextSetString(errMsgText,"");
-	    XmTextSetInsertionPosition(errMsgText, 0);
+    cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 9.0);
+    cairo_font_extents(cr, fe);
+    cairo_text_extents(cr, "M", &te);
+    *charW = (te.x_advance > 0.0) ? te.x_advance : 5.4;
+    *lineH = (fe->height > 0.0) ? fe->height + 1.5 : 11.0;
+    *pageW = gtk_print_context_get_width(context);
+    *pageH = gtk_print_context_get_height(context);
+}
 
-	  /* Reinitialize */
-	    time(&now);
-	    tblock = localtime(&now);
-	    strftime(timeStampStr,TIME_STRING_MAX,
-	      "Message Log cleared at "STRFTIME_FORMAT"\n",tblock);
-	    timeStampStr[TIME_STRING_MAX-1]='0';
-	    XmTextInsert(errMsgText, curpos, timeStampStr);
-	    curpos+=strlen(timeStampStr);
-	    sprintf(timeStampStr,"MEDM PID: %d Window ID: 0x%x",
-	      getpid(),(unsigned int)XtWindow(mainShell));
-	    timeStampStr[TIME_STRING_MAX-1]='0';
-	    XmTextInsert(errMsgText, curpos, timeStampStr);
-	    curpos+=strlen(timeStampStr);
-	    XmTextSetInsertionPosition(errMsgText, curpos);
-	}
-	break;
-    case ERR_MSG_MAINWINDOW_BTN:
-	{
-	  /* KE: This appears to work and deiconify if iconic */
-	    XMapRaised(display, XtWindow(mainShell));
-	}
-	break;
-    case ERR_MSG_PRINT_BTN:
-	{
-	    time_t now;
-	    struct tm *tblock;
-	    FILE *file;
-	    char timeStampStr[TIME_STRING_MAX];
-	    char *tmp, *psFileName, *commandBuffer;
+static void medmMessagePrintBegin(GtkPrintOperation *operation,
+                                  GtkPrintContext *context,
+                                  gpointer user_data)
+{
+    MedmMessagePrintJob *job = (MedmMessagePrintJob *)user_data;
+    cairo_font_extents_t fe;
+    double pageW, pageH, charW, lineH;
+    int maxChars, linesPerPage, pages;
+    char **raw;
+    int i;
 
-	    if(errMsgText == NULL) {
-		XBell(display,50); XBell(display,50); XBell(display,50);
-		return;
-	    }
-	    if(printToFile && !*printFile) {
-		medmPrintf(1,"\nerrMsgDlgCb: "
-		  "Printer Setup specifies Print To File, but there is no filename\n");
-		XBell(display,50); XBell(display,50); XBell(display,50);
-		return;
-	    }
-	    if(!printToFile && !*printCommand) {
-		medmPrintf(1,"\nerrMsgDlgCb: "
-		  "Printer Setup specifies Print To File, but there is no filename\n");
-		XBell(display,50); XBell(display,50); XBell(display,50);
-		return;
-	    }
-#ifdef WIN32
-	    if(!printToFile) {
-		medmPrintf(1,"\nerrMsgDlgCb: "
-		  "Printing to a printer is not available for WIN32\n"
-		  "  You can print to a file by using Print Setup\n");
-		XBell(display,50); XBell(display,50); XBell(display,50);
-		return;
-	    }
+    UNREFERENCED(operation);
+    if(!job) return;
+    medmMessagePrintMetrics(context, &pageW, &pageH, &charW, &lineH, &fe);
+    maxChars = MAX(10, (int)((pageW - 24.0) / charW));
+    linesPerPage = MAX(1, (int)((pageH - 24.0) / lineH));
+    job->linesPerPage = linesPerPage;
+    job->lines = g_ptr_array_new_with_free_func(g_free);
+    raw = g_strsplit(job->text ? job->text : "", "\n", -1);
+    for(i = 0; raw[i]; i++) {
+        int len = (int)strlen(raw[i]);
+        if(len == 0) {
+            g_ptr_array_add(job->lines, g_strdup(""));
+            continue;
+        }
+        {
+            const char *p = raw[i];
+            int remaining = len;
+            while(remaining > 0) {
+                int n = MIN(remaining, maxChars);
+                g_ptr_array_add(job->lines, g_strndup(p, (gsize)n));
+                p += n;
+                remaining -= n;
+            }
+        }
+    }
+    g_strfreev(raw);
+    pages = ((int)job->lines->len + linesPerPage - 1) / linesPerPage;
+    if(pages < 1) pages = 1;
+    gtk_print_operation_set_n_pages(operation, pages);
+}
+
+static void medmMessagePrintDraw(GtkPrintOperation *operation,
+                                 GtkPrintContext *context, int pageNr,
+                                 gpointer user_data)
+{
+    MedmMessagePrintJob *job = (MedmMessagePrintJob *)user_data;
+    cairo_t *cr;
+    cairo_font_extents_t fe;
+    double pageW, pageH, charW, lineH;
+    int start, i;
+
+    UNREFERENCED(operation);
+    if(!job || !job->lines) return;
+    cr = gtk_print_context_get_cairo_context(context);
+    medmMessagePrintMetrics(context, &pageW, &pageH, &charW, &lineH, &fe);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    start = pageNr * job->linesPerPage;
+    for(i = 0; i < job->linesPerPage; i++) {
+        int index = start + i;
+        const char *line;
+        if(index >= (int)job->lines->len) break;
+        line = (const char *)g_ptr_array_index(job->lines, index);
+        if(!line) continue;
+        cairo_move_to(cr, 12.0, 12.0 + fe.ascent + i * lineH);
+        cairo_show_text(cr, line);
+    }
+}
+
+static void medmMessagePrintClicked(GtkButton *button, gpointer user_data)
+{
+    MedmMessagePrintJob *job;
+    GtkPrintOperation *op;
+    GtkPrintOperationResult res;
+    GError *error = NULL;
+    GtkTextIter start, end;
+    GtkWindow *parent = NULL;
+    char *body;
+    char stamp[128], header[256];
+    time_t now;
+    struct tm *tblock;
+
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(!messageBuffer) return;
+    job = (MedmMessagePrintJob *)calloc(1, sizeof(MedmMessagePrintJob));
+    if(!job) return;
+    /* Original Print uses selected text when there is a selection,
+       otherwise the full log, and prepends a timestamp header. */
+    if(!gtk_text_buffer_get_selection_bounds(messageBuffer, &start, &end)) {
+        gtk_text_buffer_get_bounds(messageBuffer, &start, &end);
+    }
+    body = gtk_text_buffer_get_text(messageBuffer, &start, &end, FALSE);
+    now = time(NULL);
+    tblock = localtime(&now);
+    stamp[0] = '\0';
+    if(tblock) strftime(stamp, sizeof(stamp), STRFTIME_FORMAT, tblock);
+    snprintf(header, sizeof(header), "Message printed at %s\n\n", stamp);
+    job->text = g_strconcat(header, body ? body : "", NULL);
+    g_free(body);
+    op = gtk_print_operation_new();
+    if(!op) {
+        g_free(job->text);
+        free(job);
+        return;
+    }
+    gtk_print_operation_set_job_name(op, "MEDM Message Window");
+    gtk_print_operation_set_unit(op, GTK_UNIT_POINTS);
+    gtk_print_operation_set_use_full_page(op, FALSE);
+    gtk_print_operation_set_allow_async(op, FALSE);
+    g_signal_connect(op, "begin-print",
+                     G_CALLBACK(medmMessagePrintBegin), job);
+    g_signal_connect(op, "draw-page",
+                     G_CALLBACK(medmMessagePrintDraw), job);
+    if(messageWindow && GTK_IS_WINDOW(messageWindow)) {
+        parent = GTK_WINDOW(messageWindow);
+    }
+    res = gtk_print_operation_run(op, GTK_PRINT_OPERATION_ACTION_PRINT_DIALOG,
+                                  parent, &error);
+    if(res == GTK_PRINT_OPERATION_RESULT_ERROR) {
+        medmShowMessageDialog(NULL, "Print",
+            error ? error->message : "Unable to print message log");
+        if(error) g_error_free(error);
+    }
+    g_object_unref(op);
+    if(job->lines) g_ptr_array_free(job->lines, TRUE);
+    g_free(job->text);
+    free(job);
+}
+
+/* ------------------------------------------------------------------ */
+/* Mail dialog                                                        */
+/* ------------------------------------------------------------------ */
+static gboolean medmMessageMailCloseRequest(GtkWindow *window,
+                                            gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    if(GTK_WIDGET(window) == messageMailWindow) {
+        gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void medmMessageMailCloseClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(messageMailWindow) {
+        gtk_widget_set_visible(messageMailWindow, FALSE);
+    }
+}
+
+static void medmMessageMailSendClicked(GtkButton *button, gpointer user_data)
+{
+    const char *to, *subject, *body;
+    const char *mailCmd = getenv("MEDM_MAIL_CMD");
+    char *cmd;
+    FILE *pp;
+#if !defined(_WIN32)
+    GtkTextIter start, end;
 #endif
 
-	  /* Get selection and timestamp */
-	    time(&now);
-	    tblock = localtime(&now);
-	    tmp = XmTextGetSelection(errMsgText);
-	    strftime(timeStampStr,TIME_STRING_MAX,
-	      "MEDM Message Window Selection at "STRFTIME_FORMAT":\n\n",
-	      tblock);
-	    if(tmp == NULL) {
-		tmp = XmTextGetString(errMsgText);
-		strftime(timeStampStr,TIME_STRING_MAX,
-		  "MEDM Message Window at "STRFTIME_FORMAT":\n\n",tblock);
-	    }
-	    timeStampStr[TIME_STRING_MAX-1]='0';
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(!messageMailToEntry || !messageMailSubjectEntry || !messageMailBuffer)
+        return;
+    to = gtk_editable_get_text(GTK_EDITABLE(messageMailToEntry));
+    subject = gtk_editable_get_text(GTK_EDITABLE(messageMailSubjectEntry));
+    gtk_text_buffer_get_bounds(messageMailBuffer, &start, &end);
+#if defined(_WIN32)
+    body = gtk_text_buffer_get_text(messageMailBuffer, &start, &end, FALSE);
+    (void)body;
+    return;
+#else
+    {
+        char *bodyAlloc = gtk_text_buffer_get_text(messageMailBuffer,
+                                                   &start, &end, FALSE);
+        body = bodyAlloc ? bodyAlloc : "";
+        if(!mailCmd || !*mailCmd) mailCmd = "mail";
+        if(!to || !*to) {
+            medmPostMsg(1,
+                "errMsgSendDlgSendButtonCb: No recipient specified for mail\n");
+            g_free(bodyAlloc);
+            return;
+        }
+        cmd = g_strdup_printf("%s %s", mailCmd, to);
+        pp = popen(cmd, "w");
+        g_free(cmd);
+        if(!pp) {
+            medmPostMsg(1,
+                "errMsgSendDlgSendButtonCb: Cannot execute mail command\n");
+            g_free(bodyAlloc);
+            return;
+        }
+        if(subject && *subject) {
+            fputs("Subject: ", pp);
+            fputs(subject, pp);
+            fputs("\n\n", pp);
+        }
+        fputs(body, pp);
+        fputc('\n', pp);
+        pclose(pp);
+        g_free(bodyAlloc);
+    }
+    if(messageMailWindow && gtk_widget_get_display(messageMailWindow)) {
+        gdk_display_beep(gtk_widget_get_display(messageMailWindow));
+    }
+    if(messageMailWindow) gtk_widget_set_visible(messageMailWindow, FALSE);
+#endif
+}
 
-	  /* Create filename */
-	    psFileName = (char *)calloc(1,MAX_TOKEN_LENGTH);
-	    if(printToFile) {
-		strcpy(psFileName,printFile);
-	    } else {
-		sprintf(psFileName,"/tmp/medmMessageWindowPrintFile%d",
-		  getpid());
-	    }
+static void medmMessageMailCreateWindow(void)
+{
+    GtkWidget *win, *box, *form, *label, *entry, *scroll, *buttons;
+    GtkWidget *closeBtn, *sendBtn;
 
-	  /* Write file */
-	    file = fopen(psFileName,"w+");
-	    if(file == NULL) {
-		medmPrintf(1,"\nerrMsgDlgCb: Unable to open file: %s",
-		  psFileName);
-		XtFree(tmp);
-		free(psFileName);
-		XBell(display,50); XBell(display,50); XBell(display,50);
-		return;
-	    }
-	    fprintf(file,"%s",timeStampStr);
-	    fprintf(file,"%s",tmp);
-	    XtFree(tmp);
-	    fclose(file);
+    if(messageMailWindow) return;
+    win = medmGtkCreateUtilityWindow("MEDM Mail Message Window");
+    messageMailWindow = win;
+    g_object_add_weak_pointer(G_OBJECT(win), (gpointer *)&messageMailWindow);
+    gtk_window_set_default_size(GTK_WINDOW(win), 527, 233);
 
-	  /* Print file */
-	    if(printToFile) {
-		xInfoMsg(w,"Output sent to:\n  %s\n",psFileName);
-	    } else {
-		commandBuffer = (char *)calloc(1,MAX_TOKEN_LENGTH+256);
-		sprintf(commandBuffer,"%s %s",printCommand,psFileName);
-		system(commandBuffer);
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
 
-	      /* Delete file */
-		sprintf(commandBuffer,"rm %s",psFileName);
-		system(commandBuffer);
-		free(commandBuffer);
-	    }
+    form = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(form), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(form), 5);
+    label = gtk_label_new("To:");
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_grid_attach(GTK_GRID(form), label, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(form), entry, 1, 0, 1, 1);
+    messageMailToEntry = entry;
 
-	  /* Clean up */
-	    free(psFileName);
-	    XBell(display,50);
-	}
-	break;
-    case ERR_MSG_SEND_BTN:
-	{
-	    char *tmp;
+    label = gtk_label_new("Subject:");
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    entry = gtk_entry_new();
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_grid_attach(GTK_GRID(form), label, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(form), entry, 1, 1, 1, 1);
+    messageMailSubjectEntry = entry;
+    gtk_box_append(GTK_BOX(box), form);
 
-	    if(errMsgText == NULL) return;
-	    if(errMsgSendS == NULL) {
-		errMsgSendDlgCreateDlg();
-	    }
-	    XmTextSetString(errMsgSendToText,"");
-	    XmTextSetString(errMsgSendSubjectText,
-	      "MEDM Message Window Contents");
-	    tmp = XmTextGetSelection(errMsgText);
-	    if(tmp == NULL) {
-		tmp = XmTextGetString(errMsgText);
-	    }
-	    XmTextSetString(errMsgSendText,tmp);
-	    XtFree(tmp);
-	    XtManageChild(errMsgSendS);
-	}
-	break;
-    case ERR_MSG_HELP_BTN:
-	callBrowser(medmHelpPath,"#MessageWindow");
-	break;
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    messageMailTextView = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(messageMailTextView),
+                                GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(messageMailTextView), TRUE);
+    messageMailBuffer =
+        gtk_text_view_get_buffer(GTK_TEXT_VIEW(messageMailTextView));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),
+                                  messageMailTextView);
+    gtk_box_append(GTK_BOX(box), scroll);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    closeBtn = gtk_button_new_with_label("Close");
+    sendBtn = gtk_button_new_with_label("Send");
+    gtk_box_append(GTK_BOX(buttons), closeBtn);
+    gtk_box_append(GTK_BOX(buttons), sendBtn);
+    g_signal_connect(closeBtn, "clicked",
+                     G_CALLBACK(medmMessageMailCloseClicked), NULL);
+#if !defined(_WIN32)
+    g_signal_connect(sendBtn, "clicked",
+                     G_CALLBACK(medmMessageMailSendClicked), NULL);
+#else
+    gtk_widget_set_sensitive(sendBtn, FALSE);
+#endif
+    gtk_box_append(GTK_BOX(box), buttons);
+
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(medmMessageMailCloseRequest), NULL);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+}
+
+static void medmMessageMailClicked(GtkButton *button, gpointer user_data)
+{
+    GtkTextIter start, end;
+    char *tmp;
+    Boolean hasSelection;
+
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(!messageBuffer) return;
+    if(!messageMailWindow) medmMessageMailCreateWindow();
+    if(!messageMailWindow) return;
+    gtk_editable_set_text(GTK_EDITABLE(messageMailToEntry), "");
+    gtk_editable_set_text(GTK_EDITABLE(messageMailSubjectEntry),
+                          "MEDM Message Window Contents");
+    hasSelection = gtk_text_buffer_get_selection_bounds(messageBuffer,
+                                                        &start, &end);
+    if(!hasSelection) gtk_text_buffer_get_bounds(messageBuffer, &start, &end);
+    tmp = gtk_text_buffer_get_text(messageBuffer, &start, &end, FALSE);
+    if(messageMailBuffer) {
+        gtk_text_buffer_set_text(messageMailBuffer, tmp ? tmp : "", -1);
+    }
+    g_free(tmp);
+    gtk_window_present(GTK_WINDOW(messageMailWindow));
+}
+
+/* ------------------------------------------------------------------ */
+/* Message window UI                                                  */
+/* ------------------------------------------------------------------ */
+static void medmMessageCloseClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(messageWindow) {
+        gtk_widget_set_visible(GTK_WIDGET(messageWindow), FALSE);
+    }
+}
+
+static void medmMessageClearClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    medmMessageLogClear();
+}
+
+static void medmMessageRaiseToggled(GtkCheckButton *check, gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    medmRaiseMessageWindow = gtk_check_button_get_active(check) ? 1 : 0;
+}
+
+static gboolean medmMessageCloseRequest(GtkWindow *window, gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    if(GTK_WIDGET(window) == messageWindow) {
+        gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void medmMessageCreateWindow(void)
+{
+    GtkWidget *win, *box, *scroll, *buttons, *closeBtn, *clearBtn, *printBtn;
+    GtkWidget *mainBtn, *mailBtn, *helpBtn;
+    GtkWidget *raiseCheck;
+    char *header;
+
+    if(messageWindow) return;
+    win = medmGtkCreateUtilityWindow("MEDM Message Window");
+    messageWindow = win;
+    g_object_add_weak_pointer(G_OBJECT(win), (gpointer *)&messageWindow);
+    gtk_window_set_default_size(GTK_WINDOW(win), 521, 201);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    messageTextView = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(messageTextView), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(messageTextView), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(messageTextView),
+                                GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(messageTextView), 4);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(messageTextView), 4);
+    messageBuffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(messageTextView));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),
+                                  messageTextView);
+    gtk_box_append(GTK_BOX(box), scroll);
+
+    raiseCheck = gtk_check_button_new_with_label(
+        "Raise Message Window When Important Message is Posted");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(raiseCheck),
+                                medmRaiseMessageWindow ? TRUE : FALSE);
+    g_signal_connect(raiseCheck, "toggled",
+                     G_CALLBACK(medmMessageRaiseToggled), NULL);
+    gtk_widget_set_halign(raiseCheck, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), raiseCheck);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    closeBtn = gtk_button_new_with_label("Close");
+    clearBtn = gtk_button_new_with_label("Clear");
+    mainBtn = gtk_button_new_with_label("Main Window");
+    printBtn = gtk_button_new_with_label("Print");
+    mailBtn = gtk_button_new_with_label("Mail");
+    helpBtn = gtk_button_new_with_label("Help");
+    gtk_box_append(GTK_BOX(buttons), closeBtn);
+    gtk_box_append(GTK_BOX(buttons), clearBtn);
+    gtk_box_append(GTK_BOX(buttons), mainBtn);
+    gtk_box_append(GTK_BOX(buttons), printBtn);
+    gtk_box_append(GTK_BOX(buttons), mailBtn);
+    gtk_box_append(GTK_BOX(buttons), helpBtn);
+#if defined(_WIN32)
+    gtk_widget_set_sensitive(mailBtn, FALSE);
+#else
+    g_signal_connect(mailBtn, "clicked",
+                     G_CALLBACK(medmMessageMailClicked), NULL);
+#endif
+    g_signal_connect(closeBtn, "clicked",
+                     G_CALLBACK(medmMessageCloseClicked), NULL);
+    g_signal_connect(clearBtn, "clicked",
+                     G_CALLBACK(medmMessageClearClicked), NULL);
+    g_signal_connect_swapped(mainBtn, "clicked",
+                     G_CALLBACK(medmMainWindowPresent), NULL);
+    g_signal_connect(printBtn, "clicked",
+                     G_CALLBACK(medmMessagePrintClicked), NULL);
+    g_signal_connect_swapped(helpBtn, "clicked",
+                     G_CALLBACK(medmOpenHelpBookmark),
+                     (gpointer)"#MessageWindow");
+    gtk_box_append(GTK_BOX(box), buttons);
+
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(medmMessageCloseRequest), NULL);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+
+    /* Populate header and any early messages. */
+    messageViewReady = TRUE;
+    if(!messageInitialized) {
+        messageInitialized = TRUE;
+    }
+    header = medmMessageHeader(False);
+    if(header) {
+        medmMessageAppendToView(header);
+        g_free(header);
+    }
+    if(earlyMessageLog && earlyMessageLog->len > 0) {
+        medmMessageAppendToView(
+            "\n*** Messages received before Message Window was started:\n");
+        medmMessageAppendToView(earlyMessageLog->str);
+        medmMessageAppendToView("\n*** End of early messages\n");
+        g_string_free(earlyMessageLog, TRUE);
+        earlyMessageLog = NULL;
+    }
+}
+
+void medmShowMessageWindow(Boolean raise)
+{
+    if(!medmAppIsRunning()) return;
+    if(!messageWindow) medmMessageCreateWindow();
+    if(!messageWindow) return;
+    if(raise) {
+        gtk_window_present(GTK_WINDOW(messageWindow));
     }
 }
 
 void errMsgDlgCreateDlg(int raise)
 {
-    Widget pane;
-    Widget actionArea;
-    Widget optionArea;
-    Widget closeButton, sendButton, clearButton, printButton, helpButton;
-    XmString label;
-    Arg args[10];
-    int n;
+    if(raise) medmShowMessageWindow(True);
+}
 
-    if(errMsgS != NULL) {
-	if(raise) {
-	    Window w=XtWindow(errMsgS);;
+void popupMessageWindow(void)
+{
+    medmShowMessageWindow(True);
+}
 
-	    if(XtIsManaged(errMsgS)) XtUnmanageChild(errMsgS);
-	    XtManageChild(errMsgS);
-	  /* Raise the window if it exists (widget is realized) */
-	    if(w) XRaiseWindow(display,w);
-	}
-	return;
-    }
 
-    if(mainShell == NULL) return;
-
-    errMsgS = XtVaCreatePopupShell("errorMsgS",
-#if 0
-    /* KE: Gets iconized this way */
-      xmDialogShellWidgetClass, mainShell,
-#endif
-      topLevelShellWidgetClass, mainShell,
-      XmNtitle, "MEDM Message Window",
-      XmNdeleteResponse, XmDO_NOTHING,
-      NULL);
-
-  /* Make the window manager close button do same as Close button */
-    XmAddWMProtocolCallback(errMsgS,WM_DELETE_WINDOW,
-      errMsgDlgCb,(XtPointer)ERR_MSG_CLOSE_BTN);
-
-  /* Create paned window */
-    pane = XtVaCreateWidget("panel",
-      xmPanedWindowWidgetClass, errMsgS,
-      XmNsashWidth, 1,
-      XmNsashHeight, 1,
-      NULL);
-
-  /* Create scrolled text */
-    n = 0;
-    XtSetArg(args[n], XmNrows,  10); n++;
-    XtSetArg(args[n], XmNcolumns, 80); n++;
-    XtSetArg(args[n], XmNeditMode, XmMULTI_LINE_EDIT); n++;
-    XtSetArg(args[n], XmNeditable, False); n++;
-    errMsgText = XmCreateScrolledText(pane,"text",args,n);
-    XtManageChild(errMsgText);
-
-  /* Create option area */
-    optionArea = XtVaCreateWidget("optionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 11,
-      XmNskipAdjust, True,
-      NULL);
-
-  /* Create Toggle button */
-    label = XmStringCreateLocalized(
-      "Raise Message Window When Important Message is Posted");
-    raiseMessageWindowTB =  XtVaCreateManagedWidget("toggleButton",
-      xmToggleButtonWidgetClass, optionArea,
-      XmNlabelString, label,
-      XmNset, (Boolean)medmRaiseMessageWindow,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     0,
-      NULL);
-    XmStringFree(label);
-    XtAddCallback(raiseMessageWindowTB,XmNvalueChangedCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_RAISE_BTN);
-
-  /* Create action area */
-    actionArea = XtVaCreateWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 67,
-      XmNskipAdjust, True,
-      NULL);
-
-    closeButton = XtVaCreateManagedWidget("Close",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     1,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    11,
+/* ==== merged from medmStatusGtk.c ==== */
+/*************************************************************************\
+* Copyright (c) 2002 The University of Chicago, as Operator of Argonne
+* National Laboratory.
+* Copyright (c) 2002 The Regents of the University of California, as
+* Operator of Los Alamos National Laboratory.
+* This file is distributed subject to a Software License Agreement found
+* in the file LICENSE that is included with this distribution.
+\*************************************************************************/
 /*
-  XmNshowAsDefault,    True,
-  XmNdefaultButtonShadowThickness, 1,
-  */
-      NULL);
-    XtAddCallback(closeButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_CLOSE_BTN);
+ * GTK4 MEDM Statistics Window (replacement for the original CA Study
+ * status dialog).
+ */
 
-    clearButton = XtVaCreateManagedWidget("Clear",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_OPPOSITE_WIDGET,
-      XmNtopWidget,        closeButton,
-      XmNbottomAttachment, XmATTACH_OPPOSITE_WIDGET,
-      XmNbottomWidget,     closeButton,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     12,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    22,
-      NULL);
-    XtAddCallback(clearButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_CLEAR_BTN);
+#include "medm.h"
 
-    printButton = XtVaCreateManagedWidget("Main Window",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     23,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    33,
-      NULL);
-    XtAddCallback(printButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_MAINWINDOW_BTN);
+#define MEDM_STATUS_REFRESH_MS 5000
 
-    printButton = XtVaCreateManagedWidget("Print",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     34,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    44,
-      NULL);
-    XtAddCallback(printButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_PRINT_BTN);
+static GtkWidget *statusWindow = NULL;
+static GtkWidget *statusLabel = NULL;
+static guint statusRefreshSource = 0;
+static Boolean statusAverageMode = False;
+static double statusTotalTimeElapsed = 0.0;
+static double statusAveCAEventCount = 0.0;
+static double statusAveScreenDraws = 0.0;
+static double statusAveUpdateRequests = 0.0;
+static long statusLastUpdateRequests = 0;
+static long statusLastScreenUpdates = 0;
+static gint64 statusLastRefreshTime = 0;
 
-    sendButton = XtVaCreateManagedWidget("Mail",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     45,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    55,
-      NULL);
-#ifdef WIN32
-    XtSetSensitive(sendButton,False);
-#else
-    XtAddCallback(sendButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_SEND_BTN);
-#endif
-
-    helpButton = XtVaCreateManagedWidget("Help",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     56,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    66,
-      NULL);
-    XtAddCallback(helpButton,XmNactivateCallback,errMsgDlgCb,
-      (XtPointer)ERR_MSG_HELP_BTN);
-
-  /* Manage */
-    XtManageChild(optionArea);
-    XtManageChild(actionArea);
-    XtManageChild(pane);
-    if(raise) XtManageChild(errMsgS);
-
-  /* Initialize */
-    if(errMsgS) {
-	time_t now;
-	struct tm *tblock;
-	char timeStampStr[TIME_STRING_MAX];
-	XmTextPosition curpos = 0;
-
-	time(&now);
-	tblock = localtime(&now);
-	strftime(timeStampStr,TIME_STRING_MAX,
-	  "Message Log started at "STRFTIME_FORMAT"\n",tblock);
-	timeStampStr[TIME_STRING_MAX-1]='0';
-	XmTextInsert(errMsgText, curpos, timeStampStr);
-	curpos+=strlen(timeStampStr);
-	sprintf(timeStampStr,"MEDM PID: %d Window ID: 0x%x",
-	  getpid(),(unsigned int)XtWindow(mainShell));
-	timeStampStr[TIME_STRING_MAX-1]='0';
-	XmTextInsert(errMsgText, curpos, timeStampStr);
-	curpos+=strlen(timeStampStr);
-	XmTextSetInsertionPosition(errMsgText, curpos);
-
-      /* Copy early messages */
-	if(earlyMessages) copyEarlyMessages();
-    }
-}
-
-void errMsgSendDlgSendButtonCb(Widget w, XtPointer clientData, XtPointer callData)
+static void medmStatusCountList(DlList *list, int *dynamicCount)
 {
-    char *text, *subject, *to, cmd[1024], *p;
-    FILE *pp;
+    DlElement *pE;
 
-    UNREFERENCED(clientData);
-    UNREFERENCED(callData);
-
-    if(errMsgSendS == NULL) return;
-    subject = XmTextFieldGetString(errMsgSendSubjectText);
-    to = XmTextFieldGetString(errMsgSendToText);
-    text = XmTextGetString(errMsgSendText);
-    if(!(p = getenv("MEDM_MAIL_CMD")))
-      p = "mail";
-    p = strcpy(cmd,p);
-    p += strlen(cmd);
-    *p++ = ' ';
-#if 0
-    if(subject && *subject) {
-      /* KE: Doesn't work with Solaris */
-	sprintf(p, "-s \"%s\" ", subject);
-	p += strlen(p);
+    if(!list || !dynamicCount) return;
+    pE = list->head ? list->head->next : NULL;
+    while(pE) {
+        if(pE->type == DL_Composite && pE->structure.composite &&
+           pE->structure.composite->dlElementList) {
+            medmStatusCountList(pE->structure.composite->dlElementList,
+                                dynamicCount);
+        } else if(pE->type != DL_Display &&
+                  pE->updateType != STATIC_GRAPHIC) {
+            (*dynamicCount)++;
+        }
+        pE = pE->next;
     }
-#endif
-    if(to && *to) {
-	sprintf(p, "%s", to);
-    } else {
-	medmPostMsg(1,"errMsgSendDlgSendButtonCb: "
-	  "No recipient specified for mail\n");
-	if(to) XtFree(to);
-	if(subject) XtFree(subject);
-	if(text) XtFree(text);
-	return;
-    }
-
-#ifdef WIN32
-  /* Mail not implemented on WIN32 */
-    pp = NULL;
-#else
-    pp = popen(cmd, "w");
-#endif
-    if(!pp) {
-	medmPostMsg(1,"errMsgSendDlgSendButtonCb: "
-	  "Cannot execute mail command\n");
-	if(to) XtFree(to);
-	if(subject) XtFree(subject);
-	if(text) XtFree(text);
-	return;
-    }
-#if 1
-    if(subject && *subject) {
-	fputs("Subject: ", pp);
-	fputs(subject, pp);
-	fputs("\n\n", pp);
-    }
-#endif
-    fputs(text, pp);
-    fputc('\n', pp);      /* make sure there's a terminating newline */
-#ifndef WIN32
-  /* KE: Shouldn't be necessary to comment this out for WIN32 */
-    pclose(pp);  /* close mail program */
-#endif
-    if(to) XtFree(to);
-    if(subject) XtFree(subject);
-    if(text) XtFree(text);
-    XBell(display,50);
-    XtUnmanageChild(errMsgSendS);
-    return;
 }
 
-void errMsgSendDlgCloseButtonCb(Widget w, XtPointer clientData, XtPointer callData)
+static void medmStatusGetDisplayStats(int *displayCount, int *dynamicCount)
 {
-    UNREFERENCED(clientData);
-    UNREFERENCED(callData);
+    DisplayInfo *di;
 
-    if(errMsgSendS != NULL)
-      XtUnmanageChild(errMsgSendS);
+    *displayCount = 0;
+    *dynamicCount = 0;
+    if(!displayInfoListHead) return;
+    for(di = displayInfoListHead->next; di; di = di->next) {
+        (*displayCount)++;
+        medmStatusCountList(di->dlElementList, dynamicCount);
+    }
 }
 
-void errMsgSendDlgCreateDlg()
+static void medmStatusUpdateLabel(void)
 {
-    Widget pane=NULL;
-    Widget rowCol=NULL;
-    Widget toForm=NULL;
-    Widget toLabel=NULL;
-    Widget subjectForm=NULL;
-    Widget subjectLabel=NULL;
-    Widget actionArea=NULL;
-    Widget closeButton=NULL;
-    Widget sendButton=NULL;
-    Arg    args[10];
-    int n;
+    int channelCount = 0, channelConnected = 0, caEventCount = 0;
+    int displayCount = 0, dynamicCount = 0;
+    int updateRequests = 0, screenDraws = 0;
+    double interval = 0.0;
+    gint64 now;
+    char text[1024];
 
-    if(errMsgS == NULL) return;
-    if(errMsgSendS == NULL) {
-	errMsgSendS = XtVaCreatePopupShell("errorMsgSendS",
-#if 0
-	/* KE: Gets iconized this way */
-	  xmDialogShellWidgetClass, mainShell,
-#endif
-	  topLevelShellWidgetClass, mainShell,
-	  XmNtitle, "MEDM Mail Message Window",
-	  XmNdeleteResponse, XmDO_NOTHING,
-	  NULL);
-	pane = XtVaCreateWidget("panel",
-	  xmPanedWindowWidgetClass, errMsgSendS,
-	  XmNsashWidth, 1,
-	  XmNsashHeight, 1,
-	  NULL);
-	rowCol = XtVaCreateWidget("rowCol",
-	  xmRowColumnWidgetClass, pane,
-	  NULL);
-	toForm = XtVaCreateWidget("form",
-	  xmFormWidgetClass, rowCol,
-	  XmNshadowThickness, 0,
-	  NULL);
-	toLabel = XtVaCreateManagedWidget("To:",
-	  xmLabelGadgetClass, toForm,
-	  XmNleftAttachment,  XmATTACH_FORM,
-	  XmNtopAttachment,   XmATTACH_FORM,
-	  XmNbottomAttachment,XmATTACH_FORM,
-	  NULL);
-	errMsgSendToText = XtVaCreateManagedWidget("text",
-	  xmTextFieldWidgetClass, toForm,
-	  XmNleftAttachment,  XmATTACH_WIDGET,
-	  XmNleftWidget,      toLabel,
-	  XmNrightAttachment, XmATTACH_FORM,
-	  XmNtopAttachment,   XmATTACH_FORM,
-	  XmNbottomAttachment,XmATTACH_FORM,
-	  NULL);
-	XtManageChild(toForm);
-	subjectForm = XtVaCreateManagedWidget("form",
-	  xmFormWidgetClass, rowCol,
-	  XmNshadowThickness, 0,
-	  NULL);
-	subjectLabel = XtVaCreateManagedWidget("Subject:",
-	  xmLabelGadgetClass, subjectForm,
-	  XmNleftAttachment,  XmATTACH_FORM,
-	  XmNtopAttachment,   XmATTACH_FORM,
-	  XmNbottomAttachment,XmATTACH_FORM,
-	  NULL);
-	errMsgSendSubjectText = XtVaCreateManagedWidget("text",
-	  xmTextFieldWidgetClass, subjectForm,
-	  XmNleftAttachment,  XmATTACH_WIDGET,
-	  XmNleftWidget,      subjectLabel,
-	  XmNrightAttachment, XmATTACH_FORM,
-	  XmNtopAttachment,   XmATTACH_FORM,
-	  XmNbottomAttachment,XmATTACH_FORM,
-	  NULL);
-	XtManageChild(subjectForm);
-	n = 0;
-	XtSetArg(args[n], XmNrows,  10); n++;
-	XtSetArg(args[n], XmNcolumns, 80); n++;
-	XtSetArg(args[n], XmNeditMode, XmMULTI_LINE_EDIT); n++;
-	XtSetArg(args[n], XmNeditable, True); n++;
-	errMsgSendText = XmCreateScrolledText(rowCol,"text",args,n);
-	XtManageChild(errMsgSendText);
-	actionArea = XtVaCreateWidget("actionArea",
-	  xmFormWidgetClass, pane,
-	  XmNfractionBase, 5,
-	  XmNskipAdjust, True,
-	  XmNshadowThickness, 0,
-	  NULL);
-	closeButton = XtVaCreateManagedWidget("Close",
-	  xmPushButtonWidgetClass, actionArea,
-	  XmNtopAttachment,    XmATTACH_FORM,
-	  XmNbottomAttachment, XmATTACH_FORM,
-	  XmNleftAttachment,   XmATTACH_POSITION,
-	  XmNleftPosition,     1,
-	  XmNrightAttachment,  XmATTACH_POSITION,
-	  XmNrightPosition,    2,
-/*
-  XmNshowAsDefault,    True,
-  XmNdefaultButtonShadowThickness, 1,
-  */
-	  NULL);
-	XtAddCallback(closeButton, XmNactivateCallback,
-	  errMsgSendDlgCloseButtonCb, NULL);
-	sendButton = XtVaCreateManagedWidget("Send",
-	  xmPushButtonWidgetClass, actionArea,
-	  XmNtopAttachment,    XmATTACH_FORM,
-	  XmNbottomAttachment, XmATTACH_FORM,
-	  XmNleftAttachment,   XmATTACH_POSITION,
-	  XmNleftPosition,     3,
-	  XmNrightAttachment,  XmATTACH_POSITION,
-	  XmNrightPosition,    4,
-	  NULL);
-#ifdef WIN32
-	XtSetSensitive(sendButton,False);
-#else
-	XtAddCallback(sendButton, XmNactivateCallback,
-	  errMsgSendDlgSendButtonCb, NULL);
-#endif
+    if(!statusLabel) return;
+    now = g_get_monotonic_time();
+    if(statusLastRefreshTime > 0) {
+        interval = (double)(now - statusLastRefreshTime) / 1000000.0;
+        if(interval < 0.0) interval = 0.0;
     }
-    XtManageChild(actionArea);
-    XtManageChild(rowCol);
-    XtManageChild(pane);
-}
+    statusLastRefreshTime = now;
 
-static char medmPrintfStr[2048]; /* DANGER: Fixed buffer size */
-
-/* Priority = 1 means raise the message window */
-void medmPostMsg(int priority, char *format, ...) {
-    va_list args;
-    time_t now;
-    struct tm *tblock;
-    char timeStampStr[TIME_STRING_MAX];
-    XmTextPosition curpos=0;
-
-  /* Create (or manage) the error dialog */
-    errMsgDlgCreateDlg(medmRaiseMessageWindow && priority);
-
-  /* Do timestamp */
-    time(&now);
-    tblock = localtime(&now);
-    strftime(timeStampStr,TIME_STRING_MAX,"\n"STRFTIME_FORMAT"\n",tblock);
-    timeStampStr[TIME_STRING_MAX-1]='0';
-    if(errMsgText) {
-	curpos = XmTextGetLastPosition(errMsgText);
-	XmTextInsert(errMsgText, curpos, timeStampStr);
-	curpos+=strlen(timeStampStr);
-    } else {
-	saveEarlyMessage(timeStampStr);
-    }
-
-  /* Also print to stderr */
-#ifdef WIN32
-    lprintf(timeStampStr);
-#else
-    fprintf(stderr, "%s", timeStampStr);
-#endif
-
-  /* Start variable arguments */
-    va_start(args,format);
-    vsprintf(medmPrintfStr, format, args);
-    if(errMsgText) {
-	XmTextInsert(errMsgText, curpos, medmPrintfStr);
-	curpos+=strlen(medmPrintfStr);
-	XmTextSetInsertionPosition(errMsgText, curpos);
-	XmTextShowPosition(errMsgText, curpos);
-	XmUpdateDisplay(mainShell);
-	XFlush(display);
-    } else {
-	saveEarlyMessage(medmPrintfStr);
-    }
-
-  /* Also print to stderr. Use %s to preserve ", %, etc. */
-#ifdef WIN32
-    lprintf("%s",medmPrintfStr);
-#else
-    fprintf(stderr,"%s",medmPrintfStr);
-#endif
-    va_end(args);
-}
-
-void medmPrintf(int priority, char *format, ...)
-{
-    va_list args;
-    XmTextPosition curpos;
-
-  /* Create (or manage) the error dialog */
-    errMsgDlgCreateDlg(medmRaiseMessageWindow && priority);
-
-    va_start(args,format);
-    vsprintf(medmPrintfStr, format, args);
-    if(errMsgText) {
-	curpos = XmTextGetLastPosition(errMsgText);
-	XmTextInsert(errMsgText, curpos, medmPrintfStr);
-	curpos+=strlen(medmPrintfStr);
-	XmTextSetInsertionPosition(errMsgText, curpos);
-	XmTextShowPosition(errMsgText, curpos);
-	XmUpdateDisplay(mainShell);
-	XFlush(display);
-    } else {
-	saveEarlyMessage(medmPrintfStr);
-    }
-
-/* Also print to stderr */
-#ifdef WIN32
-    lprintf(medmPrintfStr);
-#else
-    fprintf(stderr, "%s", medmPrintfStr);
-#endif
-
-    va_end(args);
-}
-
-static int saveEarlyMessage(char *msg)
-{
-    int len, newLen;
-    int full = 0;
-
-  /* Don't do it again */
-    if(earlyMessagesDone) return 0;
-
-  /* Allocate space */
-    if(!earlyMessages) {
-	earlyMessages = (char *)calloc(EARLY_MESSAGE_SIZE, sizeof(char));
-	if(!earlyMessages) return 0;
-    }
-
-  /* Concatenate the message */
-    if(!full) {
-	len = strlen(earlyMessages);
-	newLen = strlen(msg);
-	if(len + newLen < EARLY_MESSAGE_SIZE - 14) {
-	    strcat(earlyMessages, msg);
-	    return 1;
-	} else {
-	    strcat(earlyMessages, "\n[BufferFull]");
-	    full = 1;
-	    return 0;
-	}
-    } else {
-	return 0;
-    }
-}
-
-static void copyEarlyMessages(void)
-{
-    XmTextPosition curpos;
-    char string[80];
-
-    earlyMessagesDone = 1;
-    if(!earlyMessages || !*earlyMessages) return;
-
-  /* Insert the messages */
-    curpos = XmTextGetLastPosition(errMsgText);
-    strcpy(string,"\n*** Messages received before Message Window was "
-      "started:\n");
-    XmTextInsert(errMsgText, curpos, string);
-    curpos+=strlen(string);
-    XmTextInsert(errMsgText, curpos, earlyMessages);
-    curpos+=strlen(earlyMessages);
-    strcpy(string,"\n*** End of early messages\n");
-    XmTextInsert(errMsgText, curpos, string);
-    curpos+=strlen(string);
-
-  /* Free the space */
-    free(earlyMessages);
-}
-
-int checkEarlyMessages(void)
-{
-    if(earlyMessages && !earlyMessagesDone) {
-	medmPrintf(1, "");
-	return 1;
-    } else {
-	return 0;
-    }
-}
-
-static char caStudyMsg[512];
-static char *caStatusDummyString =
-"Time Interval (sec)       =         \n"
-"CA Channels               =         \n"
-"CA Channels Connected     =         \n"
-"CA Incoming Events        =         \n"
-"MEDM Objects Updating     =         \n"
-"MEDM Objects Updated      =         \n"
-"Update Requests           =         \n"
-"Update Requests Discarded =         \n"
-"Update Requests Queued    =         \n";
-
-
-static double totalTimeElapsed = 0.0;
-static double aveCAEventCount = 0.0;
-static double aveUpdateExecuted = 0;
-static double aveUpdateRequested = 0;
-static double aveUpdateRequestDiscarded = 0;
-static Boolean caStudyAverageMode = False;
-
-void caStudyDlgCloseButtonCb(Widget w, XtPointer clientData, XtPointer callData)
-{
-    UNREFERENCED(clientData);
-    UNREFERENCED(callData);
-
-    if(caStudyS != NULL) {
-	medmStopUpdateCAStudyDlg();
-	XtUnmanageChild(caStudyS);
-    }
-    return;
-}
-
-void medmResetUpdateCAStudyDlg(Widget w, XtPointer clientData,
-  XtPointer callData)
-{
-    UNREFERENCED(w);
-    UNREFERENCED(clientData);
-    UNREFERENCED(callData);
-
-    totalTimeElapsed = 0.0;
-    aveCAEventCount = 0.0;
-    aveUpdateExecuted = 0.0;
-    aveUpdateRequested = 0.0;
-    aveUpdateRequestDiscarded = 0.0;
-
-  /* Reset the statistics */
-    updateTaskStatusGetInfo(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
-
-  /* Restart the timeout */
-    medmStartUpdateCAStudyDlg();
-}
-
-void caStudyDlgModeButtonCb(Widget w, XtPointer clientData, XtPointer callData)
-{
-    UNREFERENCED(clientData);
-    UNREFERENCED(callData);
-
-  /* Toggle the mode */
-    caStudyAverageMode = !(caStudyAverageMode);
-
-  /* Redraw the dialog */
-    medmUpdateCAStudyDlg(CASTUDY_REDRAW_ONLY,&caStudyDlgTimeOutId);
-}
-
-void medmCreateCAStudyDlg() {
-    Widget pane;
-    Widget actionArea;
-    Widget closeButton;
-    Widget resetButton;
-    Widget modeButton;
-    XmString str;
-
-    if(!caStudyS) {
-	if(mainShell == NULL) return;
-
-	caStudyS = XtVaCreatePopupShell("status",
-	  xmDialogShellWidgetClass, mainShell,
-	  XmNtitle, "MEDM Statistics Window",
-	  XmNdeleteResponse, XmDO_NOTHING,
-	  NULL);
-
-      /* Make the window manager close button do same as Close button */
-	XmAddWMProtocolCallback(caStudyS,WM_DELETE_WINDOW,
-	  caStudyDlgCloseButtonCb, NULL);
-
-	pane = XtVaCreateWidget("panel",
-	  xmPanedWindowWidgetClass, caStudyS,
-	  XmNsashWidth, 1,
-	  XmNsashHeight, 1,
-	  NULL);
-
-	str = XmStringLtoRCreate(caStatusDummyString,XmFONTLIST_DEFAULT_TAG);
-
-	caStudyLabel = XtVaCreateManagedWidget("status",
-	  xmLabelWidgetClass, pane,
-	  XmNalignment, XmALIGNMENT_BEGINNING,
-	  XmNlabelString,str,
-	  NULL);
-	XmStringFree(str);
-
-
-	actionArea = XtVaCreateWidget("actionArea",
-	  xmFormWidgetClass, pane,
-	  XmNshadowThickness, 0,
-	  XmNfractionBase, 7,
-	  XmNskipAdjust, True,
-	  NULL);
-	closeButton = XtVaCreateManagedWidget("Close",
-	  xmPushButtonWidgetClass, actionArea,
-	  XmNtopAttachment,    XmATTACH_FORM,
-	  XmNbottomAttachment, XmATTACH_FORM,
-	  XmNleftAttachment,   XmATTACH_POSITION,
-	  XmNleftPosition,     1,
-	  XmNrightAttachment,  XmATTACH_POSITION,
-	  XmNrightPosition,    2,
-	  NULL);
-	resetButton = XtVaCreateManagedWidget("Reset",
-	  xmPushButtonWidgetClass, actionArea,
-	  XmNtopAttachment,    XmATTACH_FORM,
-	  XmNbottomAttachment, XmATTACH_FORM,
-	  XmNleftAttachment,   XmATTACH_POSITION,
-	  XmNleftPosition,     3,
-	  XmNrightAttachment,  XmATTACH_POSITION,
-	  XmNrightPosition,    4,
-	  NULL);
-	modeButton = XtVaCreateManagedWidget("Mode",
-	  xmPushButtonWidgetClass, actionArea,
-	  XmNtopAttachment,    XmATTACH_FORM,
-	  XmNbottomAttachment, XmATTACH_FORM,
-	  XmNleftAttachment,   XmATTACH_POSITION,
-	  XmNleftPosition,     5,
-	  XmNrightAttachment,  XmATTACH_POSITION,
-	  XmNrightPosition,    6,
-	  NULL);
-	XtAddCallback(closeButton, XmNactivateCallback,
-	  caStudyDlgCloseButtonCb, NULL);
-	XtAddCallback(resetButton,XmNactivateCallback,
-	  medmResetUpdateCAStudyDlg, NULL);
-	XtAddCallback(modeButton,XmNactivateCallback,
-	  caStudyDlgModeButtonCb, NULL);
-	XtManageChild(actionArea);
-	XtManageChild(pane);
-    }
-    XtManageChild(caStudyS);
-
-  /* Start it if in EXECUTE mode */
-    if(globalDisplayListTraversalMode == DL_EXECUTE) {
-	medmStartUpdateCAStudyDlg();
-    }
-}
-
-static void medmUpdateCAStudyDlg(XtPointer clientData, XtIntervalId *id)
-{
-    XmString str;
-    int taskCount;
-    int periodicTaskCount;
-    int updateRequestCount;
-    int updateDiscardCount;
-    int periodicUpdateRequestCount;
-    int periodicUpdateDiscardCount;
-    int updateRequestQueued;
-    int updateExecuted;
-    int totalUpdateRequested;
-    int totalUpdateDiscarded;
-    double timeInterval;
-    int channelCount;
-    int channelConnected;
-    int caEventCount;
-
-    UNREFERENCED(id);
-
-#if DEBUG_STATISTICS
-    print("medmUpdateCAStudyDlg[1]: id=%x elapsed=%f\n",caStudyDlgTimeOutId,
-      totalTimeElapsed);
-#endif
-
-  /* Check if we should do something */
-  /* clientData is NULL except when starting up */
-    if(!caStudyS ||
-      (clientData != CASTUDY_INITIAL_UPDATE && !caStudyDlgTimeOutId) ||
-      globalDisplayListTraversalMode == DL_EDIT) {
-	caStudyDlgTimeOutId=0;
-	return;
-    }
-
-  /* Update the dialog */
-    updateTaskStatusGetInfo(&taskCount,
-      &periodicTaskCount,
-      &updateRequestCount,
-      &updateDiscardCount,
-      &periodicUpdateRequestCount,
-      &periodicUpdateDiscardCount,
-      &updateRequestQueued,
-      &updateExecuted,
-      &timeInterval);
-#ifdef MEDM_CDEV
-  /* No channels connected or CA events for CDEV */
-    channelConnected = caEventCount = 0;
-#else
     caTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
-#endif
-    totalUpdateDiscarded = updateDiscardCount + periodicUpdateDiscardCount;
-    totalUpdateRequested = updateRequestCount + periodicUpdateRequestCount +
-      totalUpdateDiscarded;
-    if(caStudyAverageMode) {
-	double elapsedTime = totalTimeElapsed;
-	totalTimeElapsed += timeInterval;
-	if(totalTimeElapsed > MIN_SIGNIFICANT_TIME_INTERVAL) {
-	    aveCAEventCount = (aveCAEventCount * elapsedTime + caEventCount) /
-	      totalTimeElapsed;
-	    aveUpdateExecuted =
-	      (aveUpdateExecuted * elapsedTime + updateExecuted) /
-	      totalTimeElapsed;
-	    aveUpdateRequested =
-	      (aveUpdateRequested * elapsedTime + totalUpdateRequested) /
-	      totalTimeElapsed;
-	    aveUpdateRequestDiscarded =
-	      (aveUpdateRequestDiscarded * elapsedTime + totalUpdateDiscarded) /
-	      totalTimeElapsed;
-	} else {
-	    aveCAEventCount =  aveUpdateExecuted = aveUpdateRequested =
-	      aveUpdateRequestDiscarded = 0.0;
-	}
-	sprintf(caStudyMsg,
-	  "AVERAGES\n\n"
-	  "CA Incoming Events        = %8.1f\n"
-	  "MEDM Objects Updated      = %8.1f\n"
-	  "Update Requests           = %8.1f\n"
-	  "Update Requests Discarded = %8.1f\n\n"
-	  "Total Time Elapsed        = %8.1f\n",
-	  aveCAEventCount,
-	  aveUpdateExecuted,
-	  aveUpdateRequested,
-	  aveUpdateRequestDiscarded,
-	  totalTimeElapsed);
+    medmStatusGetDisplayStats(&displayCount, &dynamicCount);
+    {
+        long curUpdates = medmUpdateRequestCount;
+        long curDraws = medmScreenUpdateCount;
+        if(curUpdates >= statusLastUpdateRequests) {
+            updateRequests = (int)(curUpdates - statusLastUpdateRequests);
+        }
+        if(curDraws >= statusLastScreenUpdates) {
+            screenDraws = (int)(curDraws - statusLastScreenUpdates);
+        }
+        statusLastUpdateRequests = curUpdates;
+        statusLastScreenUpdates = curDraws;
+    }
+
+    {
+        double prevElapsed = statusTotalTimeElapsed;
+        statusTotalTimeElapsed += interval;
+        if(statusAverageMode) {
+            if(statusTotalTimeElapsed > 0.01) {
+                statusAveCAEventCount =
+                    (statusAveCAEventCount * prevElapsed + caEventCount) /
+                    statusTotalTimeElapsed;
+                statusAveScreenDraws =
+                    (statusAveScreenDraws * prevElapsed + screenDraws) /
+                    statusTotalTimeElapsed;
+                statusAveUpdateRequests =
+                    (statusAveUpdateRequests * prevElapsed + updateRequests) /
+                    statusTotalTimeElapsed;
+            } else {
+                statusAveCAEventCount = 0.0;
+                statusAveScreenDraws = 0.0;
+                statusAveUpdateRequests = 0.0;
+            }
+        }
+    }
+
+    if(statusAverageMode) {
+        snprintf(text, sizeof(text),
+            "AVERAGES\n\n"
+            "CA Incoming Events        = %8.1f\n"
+            "MEDM Screen Draws         = %8.1f\n"
+            "MEDM Update Requests      = %8.1f\n\n"
+            "Total Time Elapsed        = %8.1f\n",
+            statusAveCAEventCount,
+            statusAveScreenDraws,
+            statusAveUpdateRequests,
+            statusTotalTimeElapsed);
     } else {
-	totalTimeElapsed += timeInterval;
-	sprintf(caStudyMsg,
-	  "Time Interval (sec)       = %8.2f\n"
-	  "CA Channels               = %8d\n"
-	  "CA Channels Connected     = %8d\n"
-	  "CA Incoming Events        = %8d\n"
-	  "MEDM Objects Updating     = %8d\n"
-	  "MEDM Objects Updated      = %8d\n"
-	  "Update Requests           = %8d\n"
-	  "Update Requests Discarded = %8d\n"
-	  "Update Requests Queued    = %8d\n",
-	  timeInterval,
-	  channelCount,
-	  channelConnected,
-	  caEventCount,
-	  taskCount,
-	  updateExecuted,
-	  totalUpdateRequested,
-	  totalUpdateDiscarded,
-	  updateRequestQueued);
+        snprintf(text, sizeof(text),
+            "Time Interval (sec)       = %8.2f\n"
+            "CA Channels               = %8d\n"
+            "CA Channels Connected     = %8d\n"
+            "CA Incoming Events        = %8d\n"
+            "MEDM Displays             = %8d\n"
+            "MEDM Dynamic Objects      = %8d\n"
+            "MEDM Update Requests      = %8d\n"
+            "MEDM Screen Draws         = %8d\n"
+            "Total Time Elapsed        = %8.1f\n",
+            interval,
+            channelCount,
+            channelConnected,
+            caEventCount,
+            displayCount,
+            dynamicCount,
+            updateRequests,
+            screenDraws,
+            statusTotalTimeElapsed);
     }
-    str = XmStringLtoRCreate(caStudyMsg,XmFONTLIST_DEFAULT_TAG);
-    XtVaSetValues(caStudyLabel,XmNlabelString,str,NULL);
-    XmStringFree(str);
-    XFlush(XtDisplay(caStudyS));
-    XmUpdateDisplay(caStudyS);
-
-  /* Call it again */
-    if(clientData != CASTUDY_REDRAW_ONLY) {
-	caStudyDlgTimeOutId = XtAppAddTimeOut(appContext, CASTUDYINTERVAL,
-	  medmUpdateCAStudyDlg, NULL);
-    }
-#if DEBUG_STATISTICS
-    print("medmUpdateCAStudyDlg[2]: id=%x elapsed=%f\n",caStudyDlgTimeOutId,
-      totalTimeElapsed);
-#endif
+    gtk_label_set_text(GTK_LABEL(statusLabel), text);
 }
 
-void medmStartUpdateCAStudyDlg()
+static gboolean medmStatusTimerCb(gpointer user_data)
 {
-#if DEBUG_STATISTICS
-    print("medmStartUpdateCAStudyDlg[1]: id=%x\n",caStudyDlgTimeOutId);
-#endif
-    if(caStudyDlgTimeOutId) medmStopUpdateCAStudyDlg();
-#if 0
-  /* Start the timer.  First update will be at the end of the
-     interval. */
-    caStudyDlgTimeOutId = XtAppAddTimeOut(appContext, CASTUDYINTERVAL,
-      medmUpdateCAStudyDlg, NULL);
-#else
-  /* Call the update procedure with a client data of
-     CASTUDY_INITIAL_UPDATE to indicate we are starting up.  It will
-     update and then set caStudyDlgTimeOutId. */
-#if DEBUG_STATISTICS
-    print("medmStartUpdateCAStudyDlg[2]: id=%x\n",caStudyDlgTimeOutId);
-#endif
-    medmUpdateCAStudyDlg(CASTUDY_INITIAL_UPDATE,&caStudyDlgTimeOutId);
-#if DEBUG_STATISTICS
-    print("medmStartUpdateCAStudyDlg[3]: id=%x\n",caStudyDlgTimeOutId);
-#endif
-#endif
-}
-
-void medmStopUpdateCAStudyDlg()
-{
-#if DEBUG_STATISTICS
-    print("medmStopUpdateCAStudyDlg[1]: id=%x\n",caStudyDlgTimeOutId);
-#endif
-    if(caStudyDlgTimeOutId) {
-	XtRemoveTimeOut(caStudyDlgTimeOutId);
-	caStudyDlgTimeOutId = 0;
+    UNREFERENCED(user_data);
+    if(!statusWindow || !gtk_widget_get_visible(statusWindow)) {
+        statusRefreshSource = 0;
+        return G_SOURCE_REMOVE;
     }
-#if DEBUG_STATISTICS
-    print("medmStopUpdateCAStudyDlg[2]: id=%x\n",caStudyDlgTimeOutId);
-#endif
-}
-
-int xDoNothingErrorHandler(Display *dpy, XErrorEvent *event)
-{
-  /* Return value is ignored */
-    return 0;
-}
-
-int xErrorHandler(Display *dpy, XErrorEvent *event)
-{
-    char buf[1024];     /* Warning: Fixed Size */
-    static int nerrors=0;
-    static int ended=0;
-
-  /* Prevent error storms and recursive errors */
-    if(ended) return 0;
-    if(nerrors++ > MAX_ERRORS) {
-	ended=1;
-	medmPostMsg(1,"xErrorHandler:"
-	  "Too many X errors [%d]\n"
-	  "No more will be handled\n"
-	  "Please fix the problem and restart MEDM\n",
-	  MAX_ERRORS);
-	return 0;
+    /* Original CA Study dialog freezes updates in Edit mode. */
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        return G_SOURCE_CONTINUE;
     }
-
-    if(event) {
-	XGetErrorText(dpy,event->error_code,buf,1024);
-    } else {
-	sprintf(buf,"[Event associated with error is NULL]");
-    }
-#if POST_X_ERRORS_TO_MESSAGE_WINDOW
-  /* Post to the message window (and also print to stderr there) */
-    medmPostMsg(1,"xErrorHandler:\n%s\n", buf);
-#else
-  /* Just print to stderr */
-# ifdef WIN32
-    lprintf("\n%s\n", buf);
-# else
-    fprintf(stderr,"\n%s\n", buf);
-# endif
-#endif
-
-  /* Return value is ignored */
-    return 0;
+    medmStatusUpdateLabel();
+    return G_SOURCE_CONTINUE;
 }
 
-void xtErrorHandler(char *message)
+static void medmStatusStopTimer(void)
 {
-    static int nerrors=0;
-    static int ended=0;
-
-#if DEBUG_ERRORHANDLER
-    printf("xtErrorHandler: |%s|\n",message);
-#endif
-
-  /* Prevent error storms and recursive errors */
-    if(ended) return;
-    if(nerrors++ > MAX_ERRORS) {
-	ended=1;
-	medmPostMsg(1,"xtErrorHandler:"
-	  "Too many Xt errors [%d]\n"
-	  "No more will be handled\n"
-	  "Please fix the problem and restart MEDM\n",
-	  MAX_ERRORS);
-	return;
-    }
-  /* Post the message */
-    medmPostMsg(1,"xtErrorHandler:\n%s\n", message);
-}
-
-int xInfoMsg(Widget parent, const char *fmt, ...)
-{
-    Widget warningBox,child;
-    va_list vargs;
-    static char lstring[1024];     /* Warning: Fixed Size */
-    XmString xmString;
-    Arg args[2];
-    int nargs;
-
-    va_start(vargs,fmt);
-    (void)vsprintf(lstring,fmt,vargs);
-    va_end(vargs);
-
-    if(lstring[0] != '\0') {
-	xmString=XmStringCreateLtoR(lstring,XmSTRING_DEFAULT_CHARSET);
-	nargs=0;
-	XtSetArg(args[nargs],XmNtitle,"Information"); nargs++;
-	XtSetArg(args[nargs],XmNmessageString,xmString); nargs++;
-#ifndef WIN32
-	warningBox=XmCreateWarningDialog(parent,"infoMessage",
-#else
-	warningBox=XmCreateMessageDialog(parent,"infoMessage",
-#endif
-	  args,nargs);
-	XmStringFree(xmString);
-	child=XmMessageBoxGetChild(warningBox,XmDIALOG_CANCEL_BUTTON);
-	XtDestroyWidget(child);
-	child=XmMessageBoxGetChild(warningBox,XmDIALOG_HELP_BUTTON);
-	XtDestroyWidget(child);
-	XtManageChild(warningBox);
-	XmUpdateDisplay(warningBox);
-    }
-#ifdef WIN32
-    lprintf("%s\n",lstring);
-#else
-    fprintf(stderr,"%s\n",lstring);
-#endif
-
-    return 0;
-}
-
-/*****************************************************************************
- *
- * Display Help
- *
- * Original Author: Vladimir T. Romanovski  (romsky@x4u2.desy.de)
- * Organization: KRYK/@DESY 1996
- *
- *****************************************************************************
-*/
-
-/*
- * This routine reads the MEDM_HELP environment variable and makes a system
- *   call to provide help for the display
- */
-static void displayHelpCallback(Widget shell, XtPointer client_data,
-  XtPointer call_data)
-{
-    DisplayInfo *displayInfo = (DisplayInfo *)client_data;
-    char *env = getenv("MEDM_HELP");
-    char *name = displayInfo->dlFile->name;
-
-    if(env != NULL) {
-      /* Run the help command */
-	char *command;
-
-	command = (char*)malloc(strlen(env) + strlen(name) + 5);
-	sprintf(command, "%s %s &", env, name);
-	(void)system(command);
-	free(command);
-    } else {
-      /* KE: Should no longer get here */
-      /* Print error message */
-	medmPostMsg(1,"displayHelpCallback: "
-	  "The environment variable MEDM_HELP is not set\n"
-	  "  Cannot implement help for %s\n", name);
+    if(statusRefreshSource) {
+        medmRemoveSource(statusRefreshSource);
+        statusRefreshSource = 0;
     }
 }
 
-/*
- * This routine installs a customized Motif window manager protocol for
- *   the shell widget of the display
- */
-void addDisplayHelpProtocol(DisplayInfo *displayInfo)
+static void medmStatusReset(void)
 {
-    Atom message, protocol;
-    char buf[80];
+    int channelCount = 0, channelConnected = 0, caEventCount = 0;
 
-    message = XmInternAtom (XtDisplay(displayInfo->shell),
-      "_MOTIF_WM_MESSAGES", FALSE);
-    protocol = XmInternAtom (XtDisplay(displayInfo->shell),
-      "_MEDM_DISPLAY_HELP", FALSE);
+    statusTotalTimeElapsed = 0.0;
+    statusAveCAEventCount = 0.0;
+    statusAveScreenDraws = 0.0;
+    statusAveUpdateRequests = 0.0;
+    statusLastUpdateRequests = medmUpdateRequestCount;
+    statusLastScreenUpdates = medmScreenUpdateCount;
+    statusLastRefreshTime = g_get_monotonic_time();
+    /* Discard accumulated CA events since the last sample. */
+    caTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
+    medmStatusUpdateLabel();
+}
 
-    XmAddProtocols(displayInfo->shell, message, &protocol, 1);
-    XmAddProtocolCallback(displayInfo->shell, message, protocol,
-      displayHelpCallback, (XtPointer)displayInfo);
+static void medmStatusResetClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    medmStatusReset();
+}
 
-    sprintf (buf, "Help _H Ctrl<Key>h f.send_msg %ld", protocol);
-    XtVaSetValues (displayInfo->shell, XmNmwmMenu, buf, NULL);
+static void medmStatusModeClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    statusAverageMode = !statusAverageMode;
+    medmStatusUpdateLabel();
+}
+
+static void medmStatusCloseClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(statusWindow) {
+        medmStatusStopTimer();
+        gtk_widget_set_visible(GTK_WIDGET(statusWindow), FALSE);
+    }
+}
+
+static gboolean medmStatusCloseRequest(GtkWindow *window, gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    if(GTK_WIDGET(window) == statusWindow) {
+        medmStatusStopTimer();
+        gtk_widget_set_visible(GTK_WIDGET(window), FALSE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void medmStatusCreateWindow(void)
+{
+    GtkWidget *win, *box, *buttons, *closeBtn, *resetBtn, *modeBtn;
+    PangoAttrList *attrs;
+
+    if(statusWindow) return;
+    win = medmGtkCreateUtilityWindow("MEDM Statistics Window");
+    statusWindow = win;
+    g_object_add_weak_pointer(G_OBJECT(win), (gpointer *)&statusWindow);
+    gtk_window_set_default_size(GTK_WINDOW(win), 286, 144);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    gtk_widget_set_margin_start(box, 2);
+    gtk_widget_set_margin_end(box, 2);
+    gtk_widget_set_margin_top(box, 2);
+    gtk_widget_set_margin_bottom(box, 2);
+
+    statusLabel = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(statusLabel), 0.0);
+    gtk_label_set_yalign(GTK_LABEL(statusLabel), 0.0);
+    gtk_label_set_selectable(GTK_LABEL(statusLabel), TRUE);
+    attrs = pango_attr_list_new();
+    pango_attr_list_insert(attrs, pango_attr_family_new("Monospace"));
+    pango_attr_list_insert(attrs,
+                           pango_attr_size_new_absolute(8 * PANGO_SCALE));
+    gtk_label_set_attributes(GTK_LABEL(statusLabel), attrs);
+    pango_attr_list_unref(attrs);
+    gtk_widget_set_vexpand(statusLabel, TRUE);
+    gtk_box_append(GTK_BOX(box), statusLabel);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_set_homogeneous(GTK_BOX(buttons), TRUE);
+    gtk_widget_set_margin_start(buttons, 22);
+    gtk_widget_set_margin_end(buttons, 22);
+    closeBtn = gtk_button_new_with_label("Close");
+    resetBtn = gtk_button_new_with_label("Reset");
+    modeBtn = gtk_button_new_with_label("Mode");
+    {
+        GtkCssProvider *css = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(css,
+            "button.medm-status-button { padding: 1px 4px; min-height: 0; }",
+            -1);
+        if(css) {
+            GdkDisplay *display = gtk_widget_get_display(win);
+            if(display) {
+                gtk_style_context_add_provider_for_display(display,
+                    GTK_STYLE_PROVIDER(css),
+                    GTK_STYLE_PROVIDER_PRIORITY_USER);
+            }
+            g_object_unref(css);
+        }
+        gtk_widget_add_css_class(closeBtn, "medm-status-button");
+        gtk_widget_add_css_class(resetBtn, "medm-status-button");
+        gtk_widget_add_css_class(modeBtn, "medm-status-button");
+    }
+    gtk_box_append(GTK_BOX(buttons), closeBtn);
+    gtk_box_append(GTK_BOX(buttons), resetBtn);
+    gtk_box_append(GTK_BOX(buttons), modeBtn);
+    g_signal_connect(closeBtn, "clicked",
+                     G_CALLBACK(medmStatusCloseClicked), NULL);
+    g_signal_connect(resetBtn, "clicked",
+                     G_CALLBACK(medmStatusResetClicked), NULL);
+    g_signal_connect(modeBtn, "clicked",
+                     G_CALLBACK(medmStatusModeClicked), NULL);
+    gtk_box_append(GTK_BOX(box), buttons);
+
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(medmStatusCloseRequest), NULL);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    medmStatusReset();
+}
+
+void medmShowStatisticsWindow(void)
+{
+    if(!medmAppIsRunning()) return;
+    if(!statusWindow) medmStatusCreateWindow();
+    if(!statusWindow) return;
+    gtk_window_present(GTK_WINDOW(statusWindow));
+    if(!statusRefreshSource) {
+        statusLastUpdateRequests = medmUpdateRequestCount;
+        statusLastScreenUpdates = medmScreenUpdateCount;
+        statusLastRefreshTime = g_get_monotonic_time();
+        medmStatusUpdateLabel();
+        statusRefreshSource = g_timeout_add(MEDM_STATUS_REFRESH_MS,
+                                            medmStatusTimerCb, NULL);
+    }
+}
+
+void medmCreateCAStudyDlg(void)
+{
+    medmShowStatisticsWindow();
 }

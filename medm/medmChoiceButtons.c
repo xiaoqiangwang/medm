@@ -6,42 +6,31 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_TOGGLE_BUTTONS 0
-#define DEBUG_ACCESS 0
+/*
+ * GTK4/Cairo Choice Button controller (original medmChoiceButtons.c filename).
+ */
 
 #include "medm.h"
+#include "cvtFast.h"
+#include <gio/gio.h>
+#include <ctype.h>
 
-typedef struct _MedmChoiceButtons {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
-    Record           *record;
-} MedmChoiceButtons;
-
-void choiceButtonCreateRunTimeInstance(DisplayInfo *,DlElement *);
-void choiceButtonCreateEditInstance(DisplayInfo *, DlElement *);
-
-static void choiceButtonDraw(XtPointer);
-static void choiceButtonUpdateValueCb(XtPointer);
-static void choiceButtonUpdateGraphicalInfoCb(XtPointer);
-static void choiceButtonDestroyCb(XtPointer cd);
-static void choiceButtonGetRecord(XtPointer, Record **, int *);
+/* ================================================================== */
+/* Choice Button                                                      */
+/* ================================================================== */
+static void choiceButtonGetValues(ResourceBundle *pRCB, DlElement *p);
 static void choiceButtonInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void choiceButtonSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void choiceButtonSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void choiceButtonGetValues(ResourceBundle *pRCB, DlElement *p);
+static void choiceButtonDrawElement(DisplayInfo *displayInfo,
+                                    DlElement *dlElement, cairo_t *cr);
+void choiceButtonPress(DisplayInfo *di, DlElement *el, double x, double y);
+void choiceButtonRelease(DisplayInfo *di, DlElement *el,
+                                double x, double y);
 
 static DlDispatchTable choiceButtonDlDispatchTable = {
     createDlChoiceButton,
-    NULL,
+    controllerDestroy,
     executeDlChoiceButton,
     hideDlChoiceButton,
     writeDlChoiceButton,
@@ -54,524 +43,237 @@ static DlDispatchTable choiceButtonDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    controllerCleanup,
+    choiceButtonDrawElement
+};
 
-int choiceButtonFontListIndex(DlObject *po,
-  int numButtons,
-  Stacking stacking)
+static int choiceButtonCount(DlElement *el)
 {
-    int i, useNumButtons;
-    short sqrtNumButtons;
-
-#define SHADOWS_SIZE 4             /* each Toggle Button has 2 shadows...*/
-
-  /* pay cost of sqrt() and ceil() once */
-    sqrtNumButtons = (short) ceil(sqrt((double)numButtons));
-    sqrtNumButtons = MAX(1,sqrtNumButtons);
-    useNumButtons = MAX(1,numButtons);
-
-  /* more complicated calculation based on orientation, etc */
-    for(i = MAX_FONTS-1; i >=  0; i--) {
-	switch (stacking) {
-	case ROW:
-	    if((int)(po->height/useNumButtons - SHADOWS_SIZE) >=
-	      (fontTable[i]->ascent + fontTable[i]->descent))
-	      return(i);
-	    break;
-	case ROW_COLUMN:
-	    if((int)(po->height/sqrtNumButtons - SHADOWS_SIZE) >=
-	      (fontTable[i]->ascent + fontTable[i]->descent))
-	      return(i);
-	    break;
-	case COLUMN:
-	    if((int)(po->height - SHADOWS_SIZE) >=
-	      (fontTable[i]->ascent + fontTable[i]->descent))
-	      return(i);
-	    break;
-	}
+    MedmController *pc = controllerGet(el);
+    if(pc && pc->record && pc->record->connected) {
+        if(pc->record->dataType == DBF_ENUM &&
+           pc->record->hopr > 0.0) {
+            int n = (int)(pc->record->hopr + 1);
+            if(n > 16) n = 16;
+            return n;
+        }
+        /* Original rejects non-ENUM and hopr <= 0. */
+        return 0;
     }
-    return 0;
+    /* Edit-mode preview: original creates toggle buttons without a
+       record using the resource-bundle/default labels. */
+    return 2;
 }
 
-Widget createToggleButtons(Widget parent,
-  DlObject *po,
-  Pixel fg,
-  Pixel bg,
-  int numberOfButtons,
-  char **labels,
-  XtPointer userData,
-  Widget *buttons,
-  Stacking stacking) {
-    Widget widget;
-    Arg wargs[20];
-    int i, n, maxChars, usedWidth, usedHeight;
-    short sqrtEntries;
-    double dSqrt;
-    XmFontList fontList;
+static void choiceButtonCell(DlElement *el, int index, int count,
+                             int *cx, int *cy, int *cw, int *ch)
+{
+    DlChoiceButton *cb = el->structure.choiceButton;
+    DlObject *obj = &cb->object;
 
-    maxChars = 0;
-    for(i = 0; i < numberOfButtons; i++) {
-	maxChars = MAX((size_t)maxChars, strlen(labels[i]));
-    }
-    n = 0;
-    XtSetArg(wargs[n],XmNx,(Position)po->x); n++;
-    XtSetArg(wargs[n],XmNy,(Position)po->y); n++;
-    XtSetArg(wargs[n],XmNwidth,(Dimension)po->width); n++;
-    XtSetArg(wargs[n],XmNheight,(Dimension)po->height); n++;
-    XtSetArg(wargs[n],XmNforeground,fg); n++;
-    XtSetArg(wargs[n],XmNbackground,bg); n++;
-    XtSetArg(wargs[n],XmNindicatorOn,False); n++;
-    XtSetArg(wargs[n],XmNmarginWidth,0); n++;
-    XtSetArg(wargs[n],XmNmarginHeight,0); n++;
-    XtSetArg(wargs[n],XmNresizeWidth,False); n++;
-    XtSetArg(wargs[n],XmNresizeHeight,False); n++;
-    XtSetArg(wargs[n],XmNspacing,0); n++;
-    XtSetArg(wargs[n],XmNrecomputeSize,False); n++;
-    XtSetArg(wargs[n],XmNuserData,userData); n++;
-    switch (stacking) {
-    case ROW:
-	XtSetArg(wargs[n],XmNorientation,XmVERTICAL); n++;
-	usedWidth = po->width;
-	usedHeight = (int) (po->height/MAX(1,numberOfButtons));
-	break;
+    switch(cb->stacking) {
     case COLUMN:
-	XtSetArg(wargs[n],XmNorientation,XmHORIZONTAL); n++;
-	usedWidth = (int) (po->width/MAX(1,numberOfButtons));
-	usedHeight = po->height;
-	break;
-    case ROW_COLUMN:
-	XtSetArg(wargs[n],XmNorientation,XmVERTICAL); n++;
-	dSqrt = ceil(sqrt((double)numberOfButtons));
-	sqrtEntries = MAX(2,(short)dSqrt);
-	XtSetArg(wargs[n],XmNnumColumns,sqrtEntries); n++;
-	usedWidth = po->width/sqrtEntries;
-	usedHeight = po->height/sqrtEntries;
-	break;
-    default :
-	usedWidth = 10;
-	usedHeight = 10;
+        *cw = MAX(1, (int)obj->width / count);
+        *ch = obj->height;
+        *cx = obj->x + index * (*cw);
+        *cy = obj->y;
+        break;
+    case ROW_COLUMN: {
+        int entries = (int)(sqrt((double)count) + 0.999);
+        int cols, row, col;
+        if(entries < 2) entries = 2;
+        cols = entries;
+        /* Original XmRowColumn: vertical orientation with numColumns =
+           sqrtEntries, cells sized object/sqrtEntries; fill column-major. */
+        *cw = MAX(1, (int)obj->width / cols);
+        *ch = MAX(1, (int)obj->height / cols);
+        col = index / cols;
+        row = index % cols;
+        *cx = obj->x + col * (*cw);
+        *cy = obj->y + row * (*ch);
+        break;
     }
-    widget = XmCreateRadioBox(parent,"choice",wargs,n);
-  /* now make push-in type radio buttons of the correct size */
-    fontList = fontListTable[choiceButtonFontListIndex(
-      po,numberOfButtons,stacking)];
-    n = 0;
-    XtSetArg(wargs[n],XmNshadowThickness,2); n++;
-    XtSetArg(wargs[n],XmNhighlightThickness,0); n++;
-    XtSetArg(wargs[n],XmNrecomputeSize,False); n++;
-    XtSetArg(wargs[n],XmNwidth,(Dimension)usedWidth); n++;
-    XtSetArg(wargs[n],XmNheight,(Dimension)usedHeight); n++;
-    XtSetArg(wargs[n],XmNfontList,fontList); n++;
-    XtSetArg(wargs[n],XmNalignment,XmALIGNMENT_CENTER); n++;
-    XtSetArg(wargs[n],XmNindicatorOn,False); n++;
-    XtSetArg(wargs[n],XmNindicatorSize,0); n++;
-    XtSetArg(wargs[n],XmNspacing,0); n++;
-    XtSetArg(wargs[n],XmNvisibleWhenOff,False); n++;
-    XtSetArg(wargs[n],XmNforeground,fg); n++;
-    XtSetArg(wargs[n],XmNbackground,bg); n++;
-    XtSetArg(wargs[n],XmNuserData,userData); n++;
-    for(i = 0; i < numberOfButtons; i++) {
-	XmString xmStr;
-	xmStr = XmStringCreateLocalized(labels[i]);
-	XtSetArg(wargs[n],XmNlabelString,xmStr);
-      /* Use gadgets here so that changing foreground
-	 of radioBox changes buttons */
-	buttons[i] = XmCreateToggleButtonGadget(widget,"choiceButton",
-	  wargs,n+1);
-      /* MDA - for some reason, need to do this
-	 after the fact for gadgets...  */
-	XtVaSetValues(buttons[i],XmNalignment,XmALIGNMENT_CENTER,NULL);
-	XmStringFree(xmStr);
+    case ROW:
+    default:
+        *cw = obj->width;
+        *ch = MAX(1, (int)obj->height / count);
+        *cx = obj->x;
+        *cy = obj->y + index * (*ch);
+        break;
     }
-    return widget;
 }
 
-void choiceButtonValueChangedCb(Widget  w, XtPointer clientData,
-  XtPointer callbackStruct)
+static void choiceButtonDrawElement(DisplayInfo *displayInfo,
+                                    DlElement *dlElement, cairo_t *cr)
 {
-    MedmChoiceButtons *pcb;
-    int btnNumber = (intptr_t)clientData;
-    XmToggleButtonCallbackStruct *call_data =
-      (XmToggleButtonCallbackStruct *)callbackStruct;
-    Record *pd;
+    DlChoiceButton *cb = dlElement->structure.choiceButton;
+    MedmController *pc = controllerGet(dlElement);
+    DlObject *obj = &cb->object;
+    Pixel fg = displayInfo->colormap ? displayInfo->colormap[cb->control.clr] :
+        MEDM_RGB(0,0,0);
+    Pixel bg = displayInfo->colormap ? displayInfo->colormap[cb->control.bclr] :
+        MEDM_RGB(187,187,187);
+    int n, i, selected = 0;
+    int fontIdx;
+    char defaultLabels[2][16];
 
-#if DEBUG_TOGGLE_BUTTONS
-#if 0
-    printf("\nchoiceButtonValueChangedCb:  btnNumber=%d call_data->set=%d\n",
-      btnNumber,call_data->set);
-#endif
-    {
-	int ic;
-	Boolean set,vis,radioBehavior;
-	unsigned char indicatorType;
-	WidgetList children;
-	Cardinal numChildren;
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    strcpy(defaultLabels[0], "0...");
+    strcpy(defaultLabels[1], "1...");
 
-	XtVaGetValues(XtParent(w),
-	  XmNchildren,&children, XmNnumChildren,&numChildren,
-	  NULL);
-	XtVaGetValues(XtParent(children[0]),
-	  XmNradioBehavior,&radioBehavior,NULL);
-	printf("\nchoiceButtonValueChangedCb: btnNumber=%d  XmNradioBehavior=%d  XmNindicatorType: [XmONE_OF_MANY=%d]\n",
-	  btnNumber,radioBehavior,XmONE_OF_MANY);
-	for(ic=0; ic < (int)numChildren; ic++) {
-	    XtVaGetValues(children[ic],
-	      XmNset,&set,
-	      XmNindicatorType,&indicatorType,
-	      XmNvisibleWhenOff,&vis,
-	      NULL);
-	    printf("Button %2d:  XmNset=%d  XmNindicatorType=%d  "
-	      "XmNvisibleWhenOff=%d\n",ic,set,indicatorType,vis);
-	}
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        Record *pr = pc ? pc->record : NULL;
+        if(!pr || !pr->connected) {
+            controllerFillRect(cr, obj, MEDM_RGB(255,255,255));
+            return;
+        }
+        if(!pr->readAccess) {
+            controllerFillRect(cr, obj, MEDM_RGB(0,0,0));
+            return;
+        }
+        if(cb->clrmod == ALARM) {
+            pr->monitorSeverityChanged = True;
+            fg = alarmColor(pr->severity);
+        }
+        if(pr->dataType != DBF_ENUM || pr->hopr <= 0.0) return;
+        selected = (pc && pc->localValueValid) ?
+            (int)(pc->localValue + 0.5) : (int)(pr->value + 0.5);
     }
-#endif
-  /* Only do ca_put if this widget actually initiated the channel change */
-    if(call_data->event != NULL && call_data->set == True) {
+    n = choiceButtonCount(dlElement);
+    if(n <= 0) return;
+    if(selected < 0) selected = 0;
+    if(selected >= n) selected = n - 1;
 
-      /* Button's parent (menuPane) has the displayInfo pointer */
-	XtVaGetValues(XtParent(w),XmNuserData,&pcb,NULL);
-	pd = pcb->record;
+    fontIdx = controllerFontIndex(obj->height, 0.90);
+    if(n > 1 && cb->stacking == ROW)
+        fontIdx = controllerFontIndex(obj->height / (double)n, 0.9);
+    else if(n > 1 && cb->stacking == COLUMN)
+        fontIdx = controllerFontIndex(obj->height, 0.9);
 
-	if(pd->connected) {
-	    if(pd->writeAccess) {
-#ifdef MEDM_CDEV
-		if(pd->stateStrings)
-		  medmSendString(pd, pd->stateStrings[btnNumber]);
-#else
-		medmSendDouble(pcb->record,(double)btnNumber);
-#endif
-	    } else {
-		XBell(display,50);
-		choiceButtonUpdateValueCb((XtPointer)pcb->record);
-	    }
-	}
+    for(i = 0; i < n; i++) {
+        int cx, cy, cw, ch;
+        const char *label;
+        choiceButtonCell(dlElement, i, n, &cx, &cy, &cw, &ch);
+        medmDrawBevel(cr, cx, cy, cw, ch, (i != selected), bg);
+        if(pc && pc->record && pc->record->connected &&
+           pc->record->stateStrings[i]) {
+            label = pc->record->stateStrings[i];
+        } else {
+            label = defaultLabels[i % 2];
+        }
+        medmDrawBoxText(cr, cx, cy, cw, ch, label, fontIdx, fg, True);
     }
-}
-
-static void choiceButtonUpdateGraphicalInfoCb(XtPointer cd)
-{
-    Record *pr = (Record *) cd;
-    MedmChoiceButtons *cb = (MedmChoiceButtons *) pr->clientData;
-    DlElement *dlElement = cb->dlElement;
-    DlChoiceButton *pCB = dlElement->structure.choiceButton;
-    int i;
-    Pixel fg, bg;
-    char *labels[16];
-    Widget buttons[16];
-
-#if DEBUG_TOGGLE_BUTTONS || DEBUG_ACCESS
-    printf("\nchoiceButtonUpdateGraphicalInfoCb:\n");
-#endif
-
-  /* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! */
-  /* !!!!! This is a temporary work around !!!!! */
-  /* !!!!! for the reconnection.           !!!!! */
-  /* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! */
-
-  /* KE: This causes it to not do anything for the reconnection */
-    medmRecordAddGraphicalInfoCb(cb->record,NULL);
-
-  /* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! */
-  /* !!!!! End work around                 !!!!! */
-  /* !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!! */
-
-    if(pr->dataType != DBF_ENUM) {
-	medmPostMsg(1,"choiceButtonUpdateGraphicalInfoCb:\n"
-	  "  %s is not an ENUM type\n"
-	  "  Cannot create Choice Button\n",
-	  pCB->control.ctrl);
-	return;
-    }
-    if(pr->hopr <= 0.0) {
-	medmPostMsg(1,"choiceButtonUpdateGraphicalInfoCb:\n"
-	  "  Cannot create Choice Button for %s\n",
-	  "  There are no states to assign to buttons\n",
-	  pCB->control.ctrl);
-	return;
-    }
-
-    for(i = 0; i <= pr->hopr; i++) {
-	labels[i] = pr->stateStrings[i];
-    }
-    fg = (pCB->clrmod == ALARM ? alarmColor(pr->severity) :
-      cb->updateTask->displayInfo->colormap[pCB->control.clr]);
-    bg = cb->updateTask->displayInfo->colormap[pCB->control.bclr];
-    dlElement->widget = createToggleButtons(
-      cb->updateTask->displayInfo->drawingArea,
-      &(pCB->object),
-      fg,
-      bg,
-      (int)(pr->hopr+1.5),     /* Record->hopr is a double */
-      labels,
-      (XtPointer) cb,
-      buttons,
-      pCB->stacking);
-
-    for(i = 0; i <= pr->hopr; i++) {
-	if(i==(int)pr->value)
-	  XmToggleButtonGadgetSetState(buttons[i],True,True);
-	XtAddCallback(buttons[i],XmNvalueChangedCallback,
-	  (XtCallbackProc)choiceButtonValueChangedCb,(XtPointer)(intptr_t)i);
-	XtManageChild(buttons[i]);
-    }
-    choiceButtonUpdateValueCb(cd);
-}
-
-static void choiceButtonUpdateValueCb(XtPointer cd) {
-    MedmChoiceButtons *pcb = (MedmChoiceButtons *)((Record *) cd)->clientData;
-
-#if DEBUG_TOGGLE_BUTTONS || DEBUG_ACCESS
-    printf("\nchoiceButtonUpdateValueCb:\n");
-#endif
-    updateTaskMarkUpdate(pcb->updateTask);
-}
-
-static void choiceButtonDraw(XtPointer cd) {
-    MedmChoiceButtons *pcb = (MedmChoiceButtons *) cd;
-    Record *pr = pcb->record;
-    DlElement *dlElement = pcb->dlElement;
-    Widget widget = dlElement->widget;
-    DlChoiceButton *dlChoiceButton = dlElement->structure.choiceButton;
-
-#if DEBUG_ACCESS
-    printf("\nchoiceButtonDraw: widget=%x managed=%s\n",
-      widget,widget?(XtIsManaged(widget)?"Yes":"No"):"NA");
-#endif
-
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
-
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-#if DEBUG_ACCESS
-	    printf("  [connected/access] widget=%x managed=%s precision=%d\n",
-	      widget,widget?(XtIsManaged(widget)?"Yes":"No"):"NA",
-	      pr->precision);
-#endif
-
-	    if(!widget) return;
-	    if(widget && !XtIsManaged(widget)) {
-		addCommonHandlers(widget, pcb->updateTask->displayInfo);
-		XtManageChild(widget);
-	    }
-	    if(pr->writeAccess)
-	      XDefineCursor(XtDisplay(widget),XtWindow(widget),rubberbandCursor);
-	    else
-	      XDefineCursor(XtDisplay(widget),XtWindow(widget),noWriteAccessCursor);
-	    if(pr->precision < 0) return;    /* Wait for pr->value */
-	    if(pr->dataType == DBF_ENUM) {
-		WidgetList children;
-		Cardinal numChildren;
-		int i;
-		XtVaGetValues(widget,
-		  XmNchildren,&children, XmNnumChildren,&numChildren,
-		  NULL);
-	      /* Change the color */
-		switch (dlChoiceButton->clrmod) {
-		case STATIC :
-		case DISCRETE :
-		    break;
-		case ALARM :
-		    pr->monitorSeverityChanged = True;
-		    XtVaSetValues(widget,XmNforeground,alarmColor(pr->severity),NULL);
-		    break;
-		default :
-		    medmPostMsg(1,"choiceButtonUpdateValueCb:\n");
-		    medmPrintf(0,"  Channel Name : %s\n",dlChoiceButton->control.ctrl);
-		    medmPrintf(0,"  Message: Unknown color modifier\n");
-		    return;
-		}
-		i = (int) pr->value;
-		if((i >= 0) && (i < (int)numChildren)) {
-#if DEBUG_TOGGLE_BUTTONS
-		    {
-			int ic;
-			Boolean set,vis,radioBehavior;
-			unsigned char indicatorType;
-
-			XtVaGetValues(XtParent(children[0]),
-			  XmNradioBehavior,&radioBehavior,NULL);
-			printf("\nchoiceButtonDraw: i=%d  XmNradioBehavior=%d  XmNindicatorType: [XmONE_OF_MANY=%d]\n",
-			  i,radioBehavior,XmONE_OF_MANY);
-			for(ic=0; ic < (int)numChildren; ic++) {
-			    XtVaGetValues(children[ic],
-			      XmNset,&set,
-			      XmNindicatorType,&indicatorType,
-			      XmNvisibleWhenOff,&vis,
-			      NULL);
-			    printf("Button %2d:  XmNset=%d  XmNindicatorType=%d  "
-			      "XmNvisibleWhenOff=%d\n",ic,set,indicatorType,vis);
-			}
-		    }
-#endif
-		    XmToggleButtonGadgetSetState(children[i],True,True);
-#if DEBUG_TOGGLE_BUTTONS > 1
-		    {
-			int ic;
-			Boolean set,vis;
-			unsigned char indicatorType;
-
-			printf("after:\n");
-			for(ic=0; ic < (int)numChildren; ic++) {
-			    XtVaGetValues(children[ic],
-			      XmNset,&set,
-			      XmNindicatorType,&indicatorType,
-			      XmNvisibleWhenOff,&vis,
-			      NULL);
-			    printf("Button %2d:  XmNset=%d  XmNindicatorType=%d  "
-			      "XmNvisibleWhenOff=%d\n",ic,set,indicatorType,vis);
-			}
-		    }
-#endif
-		} else {
-		    medmPostMsg(1,"choiceButtonUpdateValueCb: Got state %d.\n"
-		      "  Only have strings for %d states (starting at 0).\n"
-		      "%s  %s\n",
-		      i,(int)numChildren,
-		      ((int)numChildren == 16)?
-		      "  [Channel Access is limited to 16 strings, "
-		      "but there may be more states]\n":"",
-		      dlChoiceButton->control.ctrl);
-		    return;
-		}
-	    } else {
-		medmPostMsg(1,"choiceButtonUpdateValueCb:\n");
-		medmPrintf(1,"  Channel Name: %s\n",dlChoiceButton->control.ctrl);
-		medmPrintf(1,"  Message: Data type must be enum\n");
-		return;
-	    }
-	} else {
-#if DEBUG_ACCESS
-	    printf("  [connected/no access] widget=%x managed=%s precision=%d\n",
-	      widget,widget?(XtIsManaged(widget)?"Yes":"No"):"NA",
-	      pr->precision);
-#endif
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pcb->updateTask);
-	}
-    } else {
-#if DEBUG_ACCESS
-	printf("  [not connected] widget=%x managed=%s precision=%d\n",
-	  widget,widget?(XtIsManaged(widget)?"Yes":"No"):"NA",
-	  pr->precision);
-#endif
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pcb->updateTask);
-    }
-}
-
-void choiceButtonCreateRunTimeInstance(DisplayInfo *displayInfo,
-  DlElement *dlElement) {
-
-    MedmChoiceButtons *pcb;
-    DlChoiceButton *dlChoiceButton = dlElement->structure.choiceButton;
-
-    if(dlElement->data) {
-	pcb = (MedmChoiceButtons *)dlElement->data;
-    } else {
-	pcb = (MedmChoiceButtons *)malloc(sizeof(MedmChoiceButtons));
-	dlElement->data = (void *)pcb;
-	if(pcb == NULL) {
-	    medmPrintf(1,"\nchoiceButtonCreateRunTimeInstance:"
-	      " Memory allocation error\n");
-	    return;
-	}
-      /* Pre-initialize */
-	pcb->updateTask = NULL;
-	pcb->record = NULL;
-	pcb->dlElement = dlElement;
-
-	pcb->updateTask = updateTaskAddTask(displayInfo,
-	  &(dlChoiceButton->object),
-	  choiceButtonDraw,
-	  (XtPointer) pcb);
-	if(pcb->updateTask == NULL) {
-	    medmPrintf(1,"\nchoiceButtonCreateRunTimeInstance: Memory allocation error\n");
-	} else {
-	    updateTaskAddDestroyCb(pcb->updateTask,choiceButtonDestroyCb);
-	    updateTaskAddNameCb(pcb->updateTask,choiceButtonGetRecord);
-	}
-
-	pcb->record = medmAllocateRecord(dlChoiceButton->control.ctrl,
-	  choiceButtonUpdateValueCb,
-	  choiceButtonUpdateGraphicalInfoCb,
-	  (XtPointer) pcb);
-      /* Put up white rectangle so that unconnected channels are obvious */
-	drawWhiteRectangle(pcb->updateTask);
-    }
-}
-
-void choiceButtonCreateEditInstance(DisplayInfo *displayInfo, DlElement *dlElement)
-{
-    Widget buttons[2];
-    DlChoiceButton *dlChoiceButton = dlElement->structure.choiceButton;
-    char *labels[] = {"0...","1..."};
-
-    dlElement->widget = createToggleButtons(
-      displayInfo->drawingArea,
-      &(dlChoiceButton->object),
-      displayInfo->colormap[dlChoiceButton->control.clr],
-      displayInfo->colormap[dlChoiceButton->control.bclr],
-      2,
-      labels,
-      (XtPointer)displayInfo,
-      buttons,
-      dlChoiceButton->stacking);
-    XmToggleButtonGadgetSetState(buttons[0],True,True);
-    XtManageChildren(buttons,2);
-
-  /* Add handlers */
-    addCommonHandlers(dlElement->widget, displayInfo);
-
-    XtManageChild(dlElement->widget);
-
-    return;
 }
 
 void executeDlChoiceButton(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
+    DlChoiceButton *cb;
 
+    if(!displayInfo || !dlElement) return;
+    cb = dlElement->structure.choiceButton;
+    if(dlElement->hidden) return;
     if(displayInfo->traversalMode == DL_EXECUTE) {
-	choiceButtonCreateRunTimeInstance(displayInfo, dlElement);
-    } else if(displayInfo->traversalMode == DL_EDIT) {
-	if(dlElement->widget) {
-#if 1
-	    XtDestroyWidget(dlElement->widget);
-#endif
-	    dlElement->widget = 0;
-	}
-	choiceButtonCreateEditInstance(displayInfo, dlElement);
+        controllerCreate(displayInfo, dlElement, cb->control.ctrl, True);
+        dlElement->updateType = DYNAMIC_GRAPHIC;
+    } else {
+        dlElement->updateType = STATIC_GRAPHIC;
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlChoiceButton(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void choiceButtonDestroyCb(XtPointer cd) {
-    MedmChoiceButtons *pcb = (MedmChoiceButtons *) cd;
-    if(pcb) {
-	medmDestroyRecord(pcb->record);
-	if(pcb->dlElement->data) pcb->dlElement->data = NULL;
-	free((char *)pcb);
+void choiceButtonPress(DisplayInfo *di, DlElement *el, double x, double y)
+{
+    MedmController *pc = controllerGet(el);
+    int n, i;
+
+    if(!pc || !pc->record || !pc->record->connected ||
+       !pc->record->writeAccess) return;
+    n = choiceButtonCount(el);
+    if(n <= 0) return;
+    for(i = 0; i < n; i++) {
+        int cx, cy, cw, ch;
+        choiceButtonCell(el, i, n, &cx, &cy, &cw, &ch);
+        if(x >= cx && x < cx + cw && y >= cy && y < cy + ch) {
+            pc->pressed = True;
+            pc->pressIndex = i;
+            if(di) medmRequestRedraw(di);
+            break;
+        }
     }
 }
 
-static void choiceButtonGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmChoiceButtons *pcb = (MedmChoiceButtons *) cd;
-    *count = 1;
-    record[0] = pcb->record;
+void choiceButtonRelease(DisplayInfo *di, DlElement *el,
+                                double x, double y)
+{
+    MedmController *pc = controllerGet(el);
+    int n, i = -1;
+
+    if(!pc) return;
+    n = choiceButtonCount(el);
+    if(n > 0 && x >= 0 && y >= 0) {
+        for(int k = 0; k < n; k++) {
+            int cx, cy, cw, ch;
+            choiceButtonCell(el, k, n, &cx, &cy, &cw, &ch);
+            if(x >= cx && x < cx + cw && y >= cy && y < cy + ch) {
+                i = k;
+                break;
+            }
+        }
+    }
+    if(pc->pressed && pc->pressIndex >= 0 && i == pc->pressIndex &&
+       pc->record && pc->record->connected && pc->record->writeAccess) {
+        medmSendDouble(pc->record, (double)i);
+        pc->localValueValid = True;
+        pc->localValue = (double)i;
+    }
+    pc->pressed = False;
+    pc->pressIndex = -1;
+    if(di) medmRequestRedraw(di);
+}
+
+static void choiceButtonGetValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
+    medmGetValues(pRCB,
+      X_RC,          &(dlChoiceButton->object.x),
+      Y_RC,          &(dlChoiceButton->object.y),
+      WIDTH_RC,      &(dlChoiceButton->object.width),
+      HEIGHT_RC,     &(dlChoiceButton->object.height),
+      CTRL_RC,       &(dlChoiceButton->control.ctrl),
+      CLR_RC,        &(dlChoiceButton->control.clr),
+      BCLR_RC,       &(dlChoiceButton->control.bclr),
+      CLRMOD_RC,     &(dlChoiceButton->clrmod),
+      STACKING_RC,   &(dlChoiceButton->stacking),
+      -1);
+}
+
+static void choiceButtonInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
+    medmGetValues(pRCB,
+      CTRL_RC,       &(dlChoiceButton->control.ctrl),
+      CLR_RC,        &(dlChoiceButton->control.clr),
+      BCLR_RC,       &(dlChoiceButton->control.bclr),
+      CLRMOD_RC,     &(dlChoiceButton->clrmod),
+      STACKING_RC,   &(dlChoiceButton->stacking),
+      -1);
+}
+
+static void choiceButtonSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
+    medmGetValues(pRCB, BCLR_RC, &(dlChoiceButton->control.bclr), -1);
+}
+
+static void choiceButtonSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
+    medmGetValues(pRCB, CLR_RC, &(dlChoiceButton->control.clr), -1);
 }
 
 DlElement *createDlChoiceButton(DlElement *p)
@@ -595,7 +297,6 @@ DlElement *createDlChoiceButton(DlElement *p)
       &choiceButtonDlDispatchTable))) {
 	free(dlChoiceButton);
     }
-
     return(dlElement);
 }
 
@@ -654,10 +355,7 @@ DlElement *parseChoiceButton(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-void writeDlChoiceButton(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+void writeDlChoiceButton(FILE *stream, DlElement *dlElement, int level)
 {
     char indent[16];
     DlChoiceButton *dlChoiceButton = dlElement->structure.choiceButton;
@@ -692,44 +390,3 @@ void writeDlChoiceButton(
 #endif
 }
 
-static void choiceButtonInheritValues(ResourceBundle *pRCB, DlElement *p) {
-    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
-    medmGetValues(pRCB,
-      CTRL_RC,       &(dlChoiceButton->control.ctrl),
-      CLR_RC,        &(dlChoiceButton->control.clr),
-      BCLR_RC,       &(dlChoiceButton->control.bclr),
-      CLRMOD_RC,     &(dlChoiceButton->clrmod),
-      STACKING_RC,   &(dlChoiceButton->stacking),
-      -1);
-}
-
-static void choiceButtonGetValues(ResourceBundle *pRCB, DlElement *p) {
-    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
-    medmGetValues(pRCB,
-      X_RC,          &(dlChoiceButton->object.x),
-      Y_RC,          &(dlChoiceButton->object.y),
-      WIDTH_RC,      &(dlChoiceButton->object.width),
-      HEIGHT_RC,     &(dlChoiceButton->object.height),
-      CTRL_RC,       &(dlChoiceButton->control.ctrl),
-      CLR_RC,        &(dlChoiceButton->control.clr),
-      BCLR_RC,       &(dlChoiceButton->control.bclr),
-      CLRMOD_RC,     &(dlChoiceButton->clrmod),
-      STACKING_RC,   &(dlChoiceButton->stacking),
-      -1);
-}
-
-static void choiceButtonSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlChoiceButton->control.bclr),
-      -1);
-}
-
-static void choiceButtonSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlChoiceButton *dlChoiceButton = p->structure.choiceButton;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlChoiceButton->control.clr),
-      -1);
-}

@@ -16,22 +16,10 @@
 */
 
 /*
- *
- *  NOTE:  Xlib seems to do a pretty good job of only changing things and
- *		generating protocol when necessary.
- *	   Hence:  the XSetForeground()/XSetBackground()/XChangeGC()/...
- *		calls actually check for real change before generating
- *		protocol packets or more work.  Therefore, it's probably
- *		safe for me to rely on this mechanism, rather than
- *		doing my own checking.  Reason: somebody may change
- *		my GC behind my back and any internal buffering/checking
- *		in this reoutine may get out-of-sync wrt the current value.
- *		Performance penalty - cost of function calls instead of
- *		logical tests.  But this mechanism is guaranteed to be
- *		accurate.
- *
- *	   Alternative:  judicious use of XGetGCValues() with own checking
- *		in this routine, to avoid many function call penalties
+ * GTK4 port of updateMonitors.c: numeric formatting and sexagesimal
+ * parsing helpers.  The original X11 rectangle helpers belonged to the
+ * Motif update-task drawing layer; the GTK port draws those states
+ * directly in each object's Cairo drawing code, so they are disabled.
  */
 
 #include "medm.h"
@@ -465,6 +453,8 @@ static double strtosd(char *string, char delim, int *sign, char **rptr,
     return retval;
 }
 
+#if 0
+/* Original Motif/X11 rectangle helpers, unused by the Cairo port. */
 void drawWhiteRectangle(UpdateTask *pt)
 {
     GC gc = pt->displayInfo->gc;
@@ -640,3 +630,4 @@ void draw3DQuestionMark(UpdateTask *pt)
     XDrawArc(display, drawable, gc, dx,dy,dw,dh,225*64,180*64);
 }
 #endif
+#endif /* X11 rectangle helpers */

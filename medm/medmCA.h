@@ -117,4 +117,7 @@ typedef struct _Channel {
 void medmDestroyRecord(Record *pr);
 void medmRecordAddUpdateValueCb(Record *pr, void (*updateValueCb)(XtPointer));
 void medmRecordAddGraphicalInfoCb(Record *pr, void (*updateGraphicalInfoCb)(XtPointer));
+/* Collect runtime Records associated with an element (same set used by
+   PV Info and execute-mode drag/drop icons). Returns number written. */
+int medmCollectElementPvRecords(struct _DlElement *el, Record **out, int maxOut);
 #endif  /* __MEDMCA_H__ */

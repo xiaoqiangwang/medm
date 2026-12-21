@@ -84,7 +84,7 @@ int fontSizeTable[MAX_FONTS] = {4,6,8,10,12,14,16,18,20,
 
 /*** Print setup defaults ***/
 
-/* See medm/printUtils/utilPrint.h for definitions of macros */
+/* See medm/utilPrint.h for definitions of macros */
 
 /* The following are 1 for true and 0 for false */
 #define DEFAULT_PRINT_TOFILE 0

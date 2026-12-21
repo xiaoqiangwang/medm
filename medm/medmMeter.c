@@ -6,31 +6,21 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_COMPOSITE 0
-#define DEBUG_DELETE 0
+/*
+ * GTK4/Cairo implementations of MEDM Bar, Indicator (scale monitor) and
+ * Meter objects.  Geometry and value scaling follow the original Xc Motif
+ * widgets (xc/BarGraph.c, Indicator.c, Meter.c).
+ */
 
 #include "medm.h"
+#include "cvtFast.h"
 
-typedef struct _MedmMeter {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
-    Record           *record;
-} MedmMeter;
-
-static void meterUpdateValueCb(XtPointer cd);
-static void meterDraw(XtPointer cd);
-static void meterUpdateGraphicalInfoCb(XtPointer cd);
-static void meterDestroyCb(XtPointer cd);
-static void meterGetRecord(XtPointer, Record **, int *);
+/* ------------------------------------------------------------------ */
+/* Meter                                                              */
+/* ------------------------------------------------------------------ */
+static void meterDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                             cairo_t *cr);
+static void meterDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
 static void meterInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void meterSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void meterSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
@@ -39,7 +29,7 @@ static void meterGetValues(ResourceBundle *pRCB, DlElement *p);
 
 static DlDispatchTable meterDlDispatchTable = {
     createDlMeter,
-    NULL,
+    meterDestroy,
     executeDlMeter,
     hideDlMeter,
     writeDlMeter,
@@ -52,312 +42,248 @@ static DlDispatchTable meterDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    monitorCleanup,
+    meterDrawElement
+};
 
 void executeDlMeter(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    MedmMeter *pm = NULL;
-    Arg args[27];
-    int nargs;
-    int usedHeight, usedCharWidth, bestSize, preferredHeight;
-    Widget localWidget;
     DlMeter *dlMeter = dlElement->structure.meter;
-
-#if DEBUG_COMPOSITE
-    print("executeDlMeter: dlMeter=%x\n",dlMeter);
-#endif
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
-
-    if(!dlElement->widget) {
-	if(displayInfo->traversalMode == DL_EXECUTE) {
-	    if(dlElement->data) {
-		pm = (MedmMeter *)dlElement->data;
-	    } else {
-		pm = (MedmMeter *)malloc(sizeof(MedmMeter));
-		dlElement->data = (void *)pm;
-		if(pm == NULL) {
-		    medmPrintf(1,"\nexecuteDlMeter: Memory allocation error\n");
-		    return;
-		}
-	      /* Pre-initialize */
-		pm->updateTask = NULL;
-		pm->record = NULL;
-		pm->dlElement = dlElement;
-
-		pm->updateTask = updateTaskAddTask(displayInfo,
-		  &(dlMeter->object),
-		  meterDraw,
-		  (XtPointer)pm);
-
-		if(pm->updateTask == NULL) {
-		    medmPrintf(1,"\nexecuteDlMeter: Memory allocation error\n");
-		} else {
-		    updateTaskAddDestroyCb(pm->updateTask,meterDestroyCb);
-		    updateTaskAddNameCb(pm->updateTask,meterGetRecord);
-		}
-		pm->record = medmAllocateRecord(dlMeter->monitor.rdbk,
-		  meterUpdateValueCb,
-		  meterUpdateGraphicalInfoCb,
-		  (XtPointer)pm);
-		drawWhiteRectangle(pm->updateTask);
-	    }
-#if DEBUG_COMPOSITE
-	    print("  pm=%x\n",pm);
-#endif
-	}
-
-      /* Update the limits to reflect current src's */
-	updatePvLimits(&dlMeter->limits);
-
-      /* Create the widget */
-	nargs = 0;
-	XtSetArg(args[nargs],XtNx,(Position)dlMeter->object.x); nargs++;
-	XtSetArg(args[nargs],XtNy,(Position)dlMeter->object.y); nargs++;
-	XtSetArg(args[nargs],XtNwidth,(Dimension)dlMeter->object.width); nargs++;
-	XtSetArg(args[nargs],XtNheight,(Dimension)dlMeter->object.height); nargs++;
-	XtSetArg(args[nargs],XcNdataType,XcFval); nargs++;
-      /* KE: Need to set these 3 values explicitly and not use the defaults
-       *  because the widget is an XcLval by default and the default
-       *  initializations are into XcVType.lval, possibly giving meaningless
-       *  numbers in XcVType.fval, which is what will be used for our XcFval
-       *  widget.  They still need to be set from the lval, however, because
-       *  they are XtArgVal's, which Xt typedef's as long (exc. Cray?)
-       *  See Intrinsic.h */
-	XtSetArg(args[nargs],XcNincrement,longFval(0.)); nargs++;     /* Not used */
-	XtSetArg(args[nargs],XcNlowerBound,longFval(dlMeter->limits.lopr)); nargs++;
-	XtSetArg(args[nargs],XcNupperBound,longFval(dlMeter->limits.hopr)); nargs++;
-	XtSetArg(args[nargs],XcNdecimals,(int)dlMeter->limits.prec); nargs++;
-	XtSetArg(args[nargs],XcNscaleSegments,
-	  (dlMeter->object.width > METER_OKAY_SIZE ? 11 : 5) ); nargs++;
-	switch (dlMeter->label) {
-	case LABEL_NONE:
-	case NO_DECORATIONS:
-	    XtSetArg(args[nargs],XcNvalueVisible,FALSE); nargs++;
-	    XtSetArg(args[nargs],XcNlabel," "); nargs++;
-	    break;
-	case OUTLINE:
-	    XtSetArg(args[nargs],XcNvalueVisible,FALSE); nargs++;
-	    XtSetArg(args[nargs],XcNlabel," "); nargs++;
-	    break;
-	case LIMITS:
-	    XtSetArg(args[nargs],XcNvalueVisible,TRUE); nargs++;
-	    XtSetArg(args[nargs],XcNlabel," "); nargs++;
-	    break;
-	case CHANNEL:
-	    XtSetArg(args[nargs],XcNvalueVisible,TRUE); nargs++;
-	    XtSetArg(args[nargs],XcNlabel,dlMeter->monitor.rdbk); nargs++;
-	    break;
-	}
-	preferredHeight = dlMeter->object.height/METER_FONT_DIVISOR;
-	bestSize = dmGetBestFontWithInfo(fontTable,MAX_FONTS,NULL,
-	  preferredHeight,0,&usedHeight,&usedCharWidth,FALSE);
-	XtSetArg(args[nargs],XtNfont,fontTable[bestSize]); nargs++;
-	XtSetArg(args[nargs],XcNmeterForeground,
-	  (Pixel)displayInfo->colormap[dlMeter->monitor.clr]); nargs++;
-	XtSetArg(args[nargs],XcNmeterBackground,(Pixel)
-	  displayInfo->colormap[dlMeter->monitor.bclr]); nargs++;
-	XtSetArg(args[nargs],XtNbackground,
-	  (Pixel)displayInfo->colormap[dlMeter->monitor.bclr]); nargs++;
-	XtSetArg(args[nargs],XcNcontrolBackground,(Pixel)
-	  displayInfo->colormap[dlMeter->monitor.bclr]); nargs++;
-	/*
-	 * add the pointer to the Channel structure as userData
-	 *  to widget
-	 */
-	XtSetArg(args[nargs],XcNuserData,(XtPointer)pm); nargs++;
-	localWidget = XtCreateWidget("meter",
-	  xcMeterWidgetClass, displayInfo->drawingArea, args, nargs);
-	dlElement->widget = localWidget;
- 	if(displayInfo->traversalMode == DL_EXECUTE) {
-	    pm->dlElement->widget = localWidget;
-	} else if(displayInfo->traversalMode == DL_EDIT) {
-	    addCommonHandlers(localWidget, displayInfo);
-	    XtManageChild(localWidget);
-	}
-    } else {
-      /* There is a widget */
-	DlObject *po = &(dlElement->structure.meter->object);
-	XtVaSetValues(dlElement->widget,
-#if 1
-	/* KE: This is probably not necessary, but not sure */
-	  XmNx, (Position)po->x,
-	  XmNy, (Position)po->y,
-	  XmNwidth, (Dimension)po->width,
-	  XmNheight, (Dimension)po->height,
-#endif
-	/* This is necessary for PV Limits */
-	  XcNlowerBound, longFval(dlMeter->limits.lopr),
-	  XcNupperBound, longFval(dlMeter->limits.hopr),
-	  XcNdecimals, (int)dlMeter->limits.prec,
-	  NULL);
-    }
+    monitorExecute(displayInfo, dlElement, &dlMeter->monitor,
+                   &dlMeter->limits);
 }
 
 void hideDlMeter(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-#if DEBUG_COMPOSITE
-    print("hideDlMeter: dlElement=%x dlMeter=%x \n",
-      dlElement,dlElement->structure.composite);
-#endif
-
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void meterUpdateValueCb(XtPointer cd) {
-    MedmMeter *pm = (MedmMeter *) ((Record *)cd)->clientData;
-    updateTaskMarkUpdate(pm->updateTask);
+static void meterDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    monitorDestroy(displayInfo, dlElement, sizeof(DlMeter));
 }
 
-static void meterDraw(XtPointer cd) {
-    MedmMeter *pm = (MedmMeter *) cd;
-    Record *pr = pm->record;
-    DlElement *dlElement = pm->dlElement;
-    Widget widget = dlElement->widget;
-    DlMeter *dlMeter = dlElement->structure.meter;
-    XcVType val;
+/* Exact Xc Meter Resize/Redisplay/Draw_display port. */
+static void meterDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                             cairo_t *cr)
+{
+    DlMeter *met = dlElement->structure.meter;
+    MedmMonitor *mm = (MedmMonitor *)dlElement->data;
+    DlObject *obj = &met->object;
+    double value = 0.0;
+    Pixel fg, bg, featureFg;
+    Boolean valueVisible;
+    int W = (int)obj->width, H = (int)obj->height;
+    int faceX = 2, faceY = 2, faceW = W - 4, faceH = H - 4;
+    char upper[64], lower[64], valStr[64];
+    int fontIdx, ascent, descent, fontHeight;
+    int maxValWidth, minValWidth, maxWidth;
+    int boxX, boxY, boxW = 0, boxH = 0;
+    int lblX, lblY;
+    int meterX, meterY, meterW, meterH;
+    int centerX, centerY;
+    int markerWidth, innerRadius, outerRadius;
+    int segX1[24], segY1[24], segX2[24], segY2[24];
+    int maxValX, maxValY, minValX, minValY;
+    const char *labelStr;
+    int numSeg, j;
+    const Pixel textFg = MEDM_RGB(0, 0, 0);
 
-#if DEBUG_DELETE
-    print("meterDraw: connected=%s readAccess=%s value=%g\n",
-      pr->connected?"Yes":"No",pr->readAccess?"Yes":"No",pr->value);
-#endif
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
 
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
-
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-	    if(widget) {
-		addCommonHandlers(widget, pm->updateTask->displayInfo);
-		XtManageChild(widget);
-	    } else {
-		return;
-	    }
-	    val.fval = (float)pr->value;
-	    XcMeterUpdateValue(widget,&val);
-	    switch (dlMeter->clrmod) {
-	    case STATIC :
-	    case DISCRETE :
-		break;
-	    case ALARM :
-		pr->monitorSeverityChanged = True;
-		XcMeterUpdateMeterForeground(widget,alarmColor(pr->severity));
-		break;
-	    }
-	} else {
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pm->updateTask);
-	}
+    if(!mm) {
+        MedmMonitor tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.dlElement = dlElement;
+        tmp.monitor = &met->monitor;
+        tmp.limits = &met->limits;
+        monitorGetStatus(displayInfo, dlElement, &tmp, &value, &fg, &bg, cr);
+        bg = displayInfo->colormap ? displayInfo->colormap[met->monitor.bclr] :
+             MEDM_RGB(187,187,187);
+        featureFg = displayInfo->colormap ?
+            displayInfo->colormap[met->monitor.clr] : MEDM_RGB(0,0,0);
+        value = 0.0;
+        if(value < met->limits.lopr) value = met->limits.lopr;
+        if(value > met->limits.hopr) value = met->limits.hopr;
     } else {
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pm->updateTask);
+        if(!monitorGetStatus(displayInfo, dlElement, mm, &value, &fg, &bg, cr))
+            return;
+        featureFg = fg;
     }
-}
 
-static void meterUpdateGraphicalInfoCb(XtPointer cd) {
-    Record *pr = (Record *) cd;
-    MedmMeter *pm = (MedmMeter *) pr->clientData;
-    DlMeter *dlMeter = pm->dlElement->structure.meter;
-    Pixel pixel;
-    Widget widget = pm->dlElement->widget;
-    XcVType hopr, lopr, val;
-    short precision = 0;
-    Arg args[4];
-    int nargs = 0;
+    /* Xc monitor widgets are real children positioned at obj->x/y; the Cairo
+       canvas draws them in display coordinates via a local origin translate. */
+    cairo_save(cr);
+    cairo_translate(cr, obj->x, obj->y);
 
-    switch (pr->dataType) {
-    case DBF_STRING :
-	medmPostMsg(1,"meterUpdateGraphicalInfoCb:\n"
-	  "  Illegal channel type for %s\n"
-	  "  Cannot attach meter\n",
-	  dlMeter->monitor.rdbk);
-	return;
-    case DBF_ENUM :
-    case DBF_CHAR :
-    case DBF_INT :
-    case DBF_LONG :
-    case DBF_FLOAT :
-    case DBF_DOUBLE :
-	hopr.fval = (float)pr->hopr;
-	lopr.fval = (float)pr->lopr;
-	val.fval = (float)pr->value;
-	precision = pr->precision;
-	break;
-    default :
-	medmPostMsg(1,"meterUpdateGraphicalInfoCb:\n"
-	  "  Unknown channel type for %s\n"
-	  "  Cannot attach meter\n",
-	  dlMeter->monitor.rdbk);
-        return;
-	break;
+    valueVisible = (met->label == LIMITS || met->label == CHANNEL) ?
+        True : False;
+    labelStr = (met->label == CHANNEL) ? met->monitor.rdbk : "";
+
+    fontIdx = monitorFontIndex(H / METER_FONT_DIVISOR);
+    ascent = medmFontAscent(fontIdx);
+    descent = medmFontDescent(fontIdx);
+    fontHeight = ascent;
+    numSeg = (obj->width > METER_OKAY_SIZE) ? 11 : 5;
+
+    monitorFormatValue(met->limits.hopr, met->limits.prec,
+                       upper, sizeof(upper));
+    monitorFormatValue(met->limits.lopr, met->limits.prec,
+                       lower, sizeof(lower));
+    maxValWidth = medmTextWidth(fontIdx, upper);
+    minValWidth = medmTextWidth(fontIdx, lower);
+    maxWidth = MAX(minValWidth, maxValWidth) + 4;
+
+    if(valueVisible) {
+        boxX = W / 2 - maxWidth / 2;
+        boxY = H - fontHeight - 2 * 2 - 2;
+        boxW = maxWidth;
+        boxH = fontHeight;
+    } else {
+        boxX = 0;
+        boxY = H;
+        boxW = boxH = 0;
     }
-    if((hopr.fval == 0.0) && (lopr.fval == 0.0)) {
-	hopr.fval += 1.0;
+
+    if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+        lblX = W / 2 - medmTextWidth(fontIdx, labelStr) / 2;
+        lblY = faceY + ascent;
+    } else {
+        lblX = lblY = 2;
     }
-    if(widget != NULL) {
-      /* Set foreground pixel according to alarm */
-	pixel = (dlMeter->clrmod == ALARM) ?
-	  alarmColor(pr->severity) :
-	  pm->updateTask->displayInfo->colormap[dlMeter->monitor.clr];
-	XtSetArg(args[nargs], XcNmeterForeground, pixel); nargs++;
 
-      /* Set Channel and User limits (if apparently not set yet) */
-	dlMeter->limits.loprChannel = lopr.fval;
-	if(dlMeter->limits.loprSrc != PV_LIMITS_USER &&
-	  dlMeter->limits.loprUser == LOPR_DEFAULT) {
-	    dlMeter->limits.loprUser = lopr.fval;
-	}
-	dlMeter->limits.hoprChannel = hopr.fval;
-	if(dlMeter->limits.hoprSrc != PV_LIMITS_USER &&
-	  dlMeter->limits.hoprUser == HOPR_DEFAULT) {
-	    dlMeter->limits.hoprUser = hopr.fval;
-	}
-	dlMeter->limits.precChannel = precision;
-	if(dlMeter->limits.precSrc != PV_LIMITS_USER &&
-	  dlMeter->limits.precUser == PREC_DEFAULT) {
-	    dlMeter->limits.precUser = precision;
-	}
+    meterW = faceW - 4;
+    meterH = MAX(0, boxY - fontHeight - lblY);
+    meterH = MIN(meterW / 2, meterH);
+    meterW = MIN(meterW, 2 * meterH);
+    meterX = W / 2 - meterW / 2;
+    meterY = lblY + descent + 2;
+    centerY = meterY + meterH - 2;
+    centerX = W / 2;
+    markerWidth = MAX(3, meterW / 15);
+    innerRadius = meterH - 2 * 2 - markerWidth;
+    outerRadius = innerRadius + markerWidth;
 
-      /* Set values in the widget if src is Channel */
-	if(dlMeter->limits.loprSrc == PV_LIMITS_CHANNEL) {
-	    dlMeter->limits.lopr = lopr.fval;
-	    XtSetArg(args[nargs], XcNlowerBound, lopr.lval); nargs++;
-	}
-	if(dlMeter->limits.hoprSrc == PV_LIMITS_CHANNEL) {
-	    dlMeter->limits.hopr = hopr.fval;
-	    XtSetArg(args[nargs], XcNupperBound, hopr.lval); nargs++;
-	}
-	if(dlMeter->limits.precSrc == PV_LIMITS_CHANNEL) {
-	    dlMeter->limits.prec = precision;
-	    XtSetArg(args[nargs], XcNdecimals, (int)precision); nargs++;
-	}
-	XtSetValues(widget, args, nargs);
-	XcMeterUpdateValue(widget, &val);
+    if(numSeg > 0) {
+        int segCenterX = centerX;
+        int segCenterY = centerY - 2;
+        for(j = 0; j < numSeg; j++) {
+            double angle;
+            double cosine, sine;
+            if(numSeg > 1) {
+                angle = M_PI * 2.0 *
+                    (180.0 - ((double)(float)j / (double)(float)(numSeg - 1)) *
+                     (180.0 - 0.0)) / 360.0;
+            } else {
+                angle = M_PI * 2.0 * 180.0 / 360.0;
+            }
+            cosine = cos(angle);
+            sine = sin(angle);
+            segX1[j] = (short)(segCenterX + outerRadius * cosine);
+            segY1[j] = (short)(segCenterY - outerRadius * sine);
+            segX2[j] = (short)(segCenterX + innerRadius * cosine);
+            segY2[j] = (short)(segCenterY - innerRadius * sine);
+        }
     }
-}
 
-static void meterDestroyCb(XtPointer cd) {
-    MedmMeter *pm = (MedmMeter *)cd;
-    if(pm) {
-	medmDestroyRecord(pm->record);
-	if(pm->dlElement) pm->dlElement->data = NULL;
-	free((char *)pm);
+    maxValX = MIN(W - 2 - maxValWidth, segX1[numSeg - 1]);
+    minValX = MAX(2, segX1[0] - minValWidth);
+    maxValY = minValY = meterY + meterH + fontHeight + 1;
+
+    /* Redisplay */
+    medmDrawBevel(cr, 0, 0, W, H, True, bg);
+    cairo_save(cr);
+    cairo_rectangle(cr, faceX, faceY, faceW, faceH);
+    cairo_clip(cr);
+    if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+        medmDrawText(cr, fontIdx, lblX, lblY, labelStr, textFg);
     }
-    return;
-}
+    medmDrawBevel(cr, centerX - meterW / 2, centerY - meterH,
+                  meterW, meterH + 1, False, bg);
+    for(j = 0; j < numSeg; j++) {
+        monitorLine(cr, segX1[j], segY1[j], segX2[j], segY2[j], textFg);
+    }
+    medmDrawText(cr, fontIdx, maxValX, maxValY, upper, textFg);
+    medmDrawText(cr, fontIdx, minValX, minValY, lower, textFg);
+    cairo_restore(cr);
 
-static void meterGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmMeter *pm = (MedmMeter *)cd;
-    *count = 1;
-    record[0] = pm->record;
+    if(valueVisible) {
+        medmDrawBevel(cr, boxX - 2, boxY - 2, boxW + 4, boxH + 4,
+                      False, bg);
+    }
+
+    /* Draw_display */
+    {
+        int shift = outerRadius - innerRadius + 1;
+        int diameter = meterW - 2 * (2 + shift);
+        int radius = meterH - 2 * (2 + shift);
+        int clipX = meterX + 2;
+        int clipY = meterY + 2;
+        int clipW = meterW - 2 * 2;
+        int clipH = meterH - 3 * 2;
+        int arcX = centerX - diameter / 2 + 2;
+        int arcY = centerY - radius - shift;
+        int arcW = diameter - 2;
+        int arcH = diameter;
+
+        cairo_save(cr);
+        cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+        cairo_rectangle(cr, clipX, clipY, clipW, clipH);
+        cairo_clip(cr);
+        if(arcW > 0 && arcH > 0) {
+            double cx = arcX + arcW / 2.0;
+            double cy = arcY + arcH / 2.0;
+            double rx = arcW / 2.0;
+            double ry = arcH / 2.0;
+            medmSetSourcePixel(cr, bg);
+            cairo_save(cr);
+            /* XFillArc rasterizes at integer pixel coordinates; shift the
+               ellipse by half a pixel so Cairo's pixel-center sampling
+               matches X11's pixel-coordinate sampling. */
+            cairo_translate(cr, cx + 0.5, cy + 0.5);
+            cairo_scale(cr, rx, ry);
+            cairo_arc(cr, 0.0, 0.0, 1.0, M_PI, 2.0 * M_PI);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+            cairo_restore(cr);
+        }
+        cairo_restore(cr);
+    }
+
+    {
+        float valf = (float)value;
+        float lof = (float)met->limits.lopr;
+        float hif = (float)met->limits.hopr;
+        float dim = monitorCorrelateF(valf - lof, hif - lof, 180.0f);
+        double angle = M_PI * 2.0 * (180.0 - dim) / 360.0;
+        double cosine = cos(angle);
+        double sine = sin(angle);
+        int px, py, baseMultiplier;
+        int tri[3][2];
+        px = (short)(centerX + (innerRadius - 4) * cosine);
+        py = (short)((centerY - 2) - (innerRadius - 4) * sine);
+        baseMultiplier = (short)MAX(3, innerRadius / 15);
+        tri[0][0] = px;
+        tri[0][1] = py;
+        tri[1][0] = centerX - (int)(baseMultiplier * sine);
+        tri[1][1] = (centerY - 2) - 2 - (int)(baseMultiplier * cosine);
+        tri[2][0] = centerX + (int)(baseMultiplier * sine);
+        tri[2][1] = (centerY - 2) - 2 + (int)(baseMultiplier * cosine);
+        {
+            int clipX = meterX + 2;
+            int clipY = meterY + 2;
+            int clipW = meterW - 2 * 2;
+            int clipH = meterH - 3 * 2;
+            monitorFillPolygon(cr, tri, 3, clipX, clipY, clipW, clipH,
+                               featureFg);
+        }
+    }
+
+    if(valueVisible) {
+        monitorFormatValue(value, met->limits.prec, valStr, sizeof(valStr));
+        monitorDrawValueText(cr, fontIdx, boxX, boxY, boxW, boxH, valStr);
+    }
+    cairo_restore(cr);
 }
 
 DlElement *createDlMeter(DlElement *p)
@@ -381,7 +307,6 @@ DlElement *createDlMeter(DlElement *p)
       &meterDlDispatchTable))) {
 	free(dlMeter);
     }
-
     return(dlElement);
 }
 
@@ -443,10 +368,7 @@ DlElement *parseMeter(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-void writeDlMeter(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+void writeDlMeter(FILE *stream, DlElement *dlElement, int level)
 {
     int i;
     char indent[16];
@@ -475,7 +397,8 @@ void writeDlMeter(
     fprintf(stream,"\n%s}",indent);
 }
 
-static void meterInheritValues(ResourceBundle *pRCB, DlElement *p) {
+static void meterInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlMeter *dlMeter = p->structure.meter;
     medmGetValues(pRCB,
       RDBK_RC,       &(dlMeter->monitor.rdbk),
@@ -490,12 +413,12 @@ static void meterInheritValues(ResourceBundle *pRCB, DlElement *p) {
 static void meterGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
 {
     DlMeter *dlMeter = pE->structure.meter;
-
     *(ppL) = &(dlMeter->limits);
     *(pN) = dlMeter->monitor.rdbk;
 }
 
-static void meterGetValues(ResourceBundle *pRCB, DlElement *p) {
+static void meterGetValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlMeter *dlMeter = p->structure.meter;
     medmGetValues(pRCB,
       X_RC,          &(dlMeter->object.x),
@@ -514,15 +437,11 @@ static void meterGetValues(ResourceBundle *pRCB, DlElement *p) {
 static void meterSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlMeter *dlMeter = p->structure.meter;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlMeter->monitor.bclr),
-      -1);
+    medmGetValues(pRCB, BCLR_RC, &(dlMeter->monitor.bclr), -1);
 }
 
 static void meterSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlMeter *dlMeter = p->structure.meter;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlMeter->monitor.clr),
-      -1);
+    medmGetValues(pRCB, CLR_RC, &(dlMeter->monitor.clr), -1);
 }

@@ -6,60 +6,42 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
+/*
+ * GTK4/Cairo Image object.  Uses GdkPixbuf for image decoding instead of
+ * the original xgif XImage code.
+ */
 
-#define DEBUG_ANIMATE 0
-#define DEBUG_CALC 0
-
-#define DEFAULT_TIME 1
-#define ANIMATE_TIME(gif) \
-  ((gif)->frames[CURFRAME(gif)]->DelayTime ? \
-  ((gif)->frames[CURFRAME(gif)]->DelayTime)/100. : DEFAULT_TIME)
-
-#include <ctype.h>
-#include <postfix.h>
 #include "medm.h"
-#include "xgif.h"
+#include "cvtFast.h"
+#include <postfix.h>
 
-#include <X11/keysym.h>
-
-typedef struct _Image {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+typedef struct _MedmImage {
+    DlElement        *dlElement;
     Record           **records;
     DisplayInfo      *displayInfo;
-    Boolean          validCalc;
+    GdkPixbuf        **frames;
+    int              *delays;
+    int              frameCount;
+    int              curFrame;
+    guint            animSource;
+    char             loadedName[MAX_TOKEN_LENGTH];
     Boolean          animate;
+    Boolean          validCalc;
     char             post[MAX_TOKEN_LENGTH];
 } MedmImage;
 
-/* Function prototypes */
-
-static void destroyDlImage(DisplayInfo *displayInfo, DlElement *pE);
-static void drawImage(MedmImage *pi);
-static void imageDestroyCb(XtPointer cd);
-static void imageDraw(XtPointer cd);
-static void imageGetRecord(XtPointer cd, Record **record, int *count);
-static void imageGetValues(ResourceBundle *pRCB, DlElement *pE);
+static void imageUpdateValueCb(XtPointer cd);
+static void imageDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void imageCleanup(DlElement *dlElement);
 static void imageGetValues(ResourceBundle *pRCB, DlElement *pE);
 static void imageInheritValues(ResourceBundle *pRCB, DlElement *pE);
-static void imageUpdateGraphicalInfoCb(XtPointer cd);
-static void imageUpdateValueCb(XtPointer cd);
-static void imageUpdateValueCb(XtPointer cd);
 static void imageScale(DlElement *dlElement, int xOffset, int yOffset);
-static void imageFileSelectionCb(Widget w, XtPointer cd, XtPointer cbs);
-static long calculateAndSetImageFrame(MedmImage *pi);
+static void imageDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                             cairo_t *cr);
 
 static DlDispatchTable imageDlDispatchTable = {
     createDlImage,
-    destroyDlImage,
+    imageDestroy,
     executeDlImage,
     hideDlImage,
     writeDlImage,
@@ -72,452 +54,776 @@ static DlDispatchTable imageDlDispatchTable = {
     imageScale,
     genericOrient,
     NULL,
-    NULL};
+    imageCleanup,
+    imageDrawElement
+};
 
-Widget imageNameFSD;     /* Cannot be static - is initialized elsewhere */
-static char imageName[MAX_TOKEN_LENGTH];
-
-void executeDlImage(DisplayInfo *displayInfo, DlElement *dlElement)
+static char *imageFindFile(const char *name, DisplayInfo *displayInfo)
 {
-    GIFData *gif = NULL;
-    DlImage *dlImage = dlElement->structure.image;
-    long status;
-    short errnum;
+    static char path[PATH_MAX];
+    FILE *fp;
 
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
-
-  /* Get the gif */
-    switch(dlImage->imageType) {
-    case GIF_IMAGE:
-	if(dlImage->privateData == NULL) {
-	  /* Not initialized */
-	    if(!initializeGIF(displayInfo,dlImage)) {
-	      /* Something failed - bail out! */
-		if(dlImage->privateData != NULL) freeGIF(dlImage);
-	    }
-	    gif = (GIFData *)dlImage->privateData;
-#if DEBUG_ANIMATE
-	    print("executeDlImage: %s dlImage=%x gif=%x nFrames=%d\n",
-	      gif->imageName,dlImage,gif,gif?gif->nFrames:-1);
-#endif
-	} else {
-	  /* Already initialized */
-	    gif = (GIFData *)dlImage->privateData;
-	  /* Check if filename has changed */
-	    if(strcmp(gif->imageName,dlImage->imageName)) {
-		if(!initializeGIF(displayInfo,dlImage)) {
-		  /* Something failed - bail out! */
-		    if(dlImage->privateData != NULL) freeGIF(dlImage);
-		}
-		gif = (GIFData *)dlImage->privateData;
-	    }
-	}
-	break;
-    case NO_IMAGE:
-    case TIFF_IMAGE:
-	if(dlImage->privateData != NULL) freeGIF(dlImage);
-	gif = NULL;
+    if(!name || !*name) return NULL;
+    if((fp = fopen(name, "rb")) != NULL) {
+        fclose(fp);
+        strncpy(path, name, PATH_MAX - 1);
+        path[PATH_MAX - 1] = '\0';
+        return path;
     }
+    /* Original isPath() only treats a leading delimiter as an explicit
+       full path; relative subdirectory names still search ADL dir and
+       EPICS_DISPLAY_PATH. */
+    if(name[0] == MEDM_DIR_DELIMITER_CHAR) return NULL;
 
+    /* Relative to the ADL file directory, as original loadGIF does. */
+    if(displayInfo && displayInfo->dlFile && displayInfo->dlFile->name[0]) {
+        char *slash;
+        strncpy(path, displayInfo->dlFile->name, PATH_MAX - 1);
+        path[PATH_MAX - 1] = '\0';
+        slash = strrchr(path, MEDM_DIR_DELIMITER_CHAR);
+        if(slash) {
+            size_t dirLen;
+            *(++slash) = '\0';
+            dirLen = strlen(path);
+            if(dirLen + strlen(name) < sizeof(path)) {
+                strcat(path, name);
+                if((fp = fopen(path, "rb")) != NULL) {
+                    fclose(fp);
+                    return path;
+                }
+            }
+        }
+    }
+    {
+        char *dir = getenv("EPICS_DISPLAY_PATH");
+        if(dir) {
+            int startPos = 0;
+            char dirName[PATH_MAX];
+            while(extractStringBetweenColons(dir, dirName, startPos, &startPos)) {
+                snprintf(path, sizeof(path), "%s/%s", dirName, name);
+                if((fp = fopen(path, "rb")) != NULL) {
+                    fclose(fp);
+                    return path;
+                }
+            }
+        }
+    }
+    return NULL;
+}
 
-  /* Return if there is no gif */
-    if(!gif) return;
-
-  /* Allocate and fill in MedmImage struct */
-    if(displayInfo->traversalMode == DL_EXECUTE) {
-      /* EXECUTE mode */
-	if(gif->nFrames <= 1 && !*dlImage->dynAttr.chan[0]) {
-	  /* Is an unanimated, non-dynamic image.  Don't update. Just
-             draw it.  */
-	    Drawable drawable = updateInProgress?
-	      displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
-	    dlElement->updateType = STATIC_GRAPHIC;
-	    drawGIF(displayInfo, dlImage, drawable);
-	} else {
-	  /* Handle any possible update situation */
-	    MedmImage *pi;
-	    int i;
-
-	  /* If the data is not defined, define it.  Otherwise go on */
-	    if(!dlElement->data) {
-		pi = (MedmImage *)malloc(sizeof(MedmImage));
-		dlElement->updateType = DYNAMIC_GRAPHIC;
-		dlElement->data = (void *)pi;
-		if(pi == NULL) {
-		    medmPrintf(1,"\nexecuteDlImage: Memory allocation error\n");
-		    return;
-		}
-
-	      /* Pre-initialize */
-		pi->updateTask = NULL;
-		pi->records = NULL;
-		pi->dlElement = dlElement;
-		pi->displayInfo = displayInfo;
-		pi->validCalc = False;
-		pi->animate = False;
-		pi->post[0] = '\0';
-		pi->updateTask = updateTaskAddTask(displayInfo,
-		  &(dlImage->object), imageDraw, (XtPointer)pi);
-		if(pi->updateTask == NULL) {
-		    medmPrintf(1,"\nexecuteDlImage: Memory allocation error\n");
-		    return;
-		} else {
-		    updateTaskAddDestroyCb(pi->updateTask,imageDestroyCb);
-		    updateTaskAddNameCb(pi->updateTask,imageGetRecord);
-		}
-
-	      /* Check if the image calc is blank */
-		if(!*dlImage->calc) {
-		  /* Animate */
-		    if(gif->nFrames > 1) pi->animate = True;
-		    pi->validCalc = False;
-		} else {
-		  /* Calculate the postfix for the image calc */
-		    pi->animate = False;
-		    status = postfix(dlImage->calc, pi->post, &errnum);
-		    if(status) {
-			medmPostMsg(1,"executeDlImage:\n"
-			  "  Invalid calc expression [error %d]: "
-			  "%s\n  for %s\n",
-			  errnum, dlImage->calc, dlImage->dynAttr.chan);
-			pi->validCalc = False;
-		    } else {
-			pi->validCalc = True;
-		    }
-		}
-
-	      /* Setup records if there is a channel */
-		if(*dlImage->dynAttr.chan[0]) {
-		    if(pi->updateTask) {
-			updateTaskAddNameCb(pi->updateTask,imageGetRecord);
-		    }
-
-		  /* Do rest of setup only if vis is not static or
-                     there is a valid image calc */
-		    if(!isStaticDynamic(&dlImage->dynAttr, False) ||
-		      pi->validCalc) {
-		      /* Allocate the records */
-			pi->records =
-			  medmAllocateDynamicRecords(&dlImage->dynAttr,
-			    imageUpdateValueCb,
-			    imageUpdateGraphicalInfoCb,
-			    (XtPointer)pi);
-
-		      /* Calculate the postfix for visibility calc */
-			if(!isStaticDynamic(&dlImage->dynAttr, False)) {
-			    calcPostfix(&dlImage->dynAttr);
-			}
-
-		      /* Monitor the appropriate dynamic attribute values */
-			setDynamicAttrMonitorFlags(&dlImage->dynAttr,
-			  pi->records);
-			if(pi->validCalc) {
-			    for(i=0; i < MAX_CALC_RECORDS; i++) {
-				if(i == 0) {
-				    if(calcUsesStatus(dlImage->calc)) {
-					pi->records[i]->monitorStatusChanged = True;
-				    }
-				    if(calcUsesSeverity(dlImage->calc)) {
-					pi->records[i]->monitorSeverityChanged = True;
-				    }
-				}
-				if(pi->records[i]) {
-				    pi->records[i]->monitorValueChanged = True;
-				}
-			    }
-			}
-		    }
-		}
-	    }
-	}
-    } else {
-      /* EDIT mode */
-	gif->curFrame = 0;
-	if(dlImage->object.width == gif->currentWidth &&
-	  dlImage->object.height == gif->currentHeight) {
-	    drawGIF(displayInfo, dlImage, displayInfo->drawingAreaPixmap);
-	} else {
-	    resizeGIF(dlImage);
-	    drawGIF(displayInfo, dlImage, displayInfo->drawingAreaPixmap);
-	}
+static void imageStopAnimation(MedmImage *pi)
+{
+    if(pi && pi->animSource) {
+        medmRemoveSource(pi->animSource);
+        pi->animSource = 0;
     }
 }
 
-void hideDlImage(DisplayInfo *displayInfo, DlElement *dlElement)
+static void imageFreeFrames(MedmImage *pi)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
-    hideDrawnElement(displayInfo, dlElement);
-}
-
-/* This routine is the update task.  It is called for updates and for
-   drawing area exposures */
-static void imageDraw(XtPointer cd)
-{
-    MedmImage *pi = (MedmImage *)cd;
-    Record *pR = pi->records?pi->records[0]:NULL;
-    DlImage *dlImage = pi->dlElement->structure.image;
-
-  /* Branch on whether there is a channel or not */
-    if(*dlImage->dynAttr.chan[0]) {
-      /* A channel is defined */
-	updateTaskSetScanRate(pi->updateTask, 0.0);
-	if(isConnected(pi->records)) {
-	    if(pR->readAccess) {
-		long status = calculateAndSetImageFrame(pi);
-
-	      /* Draw depending on visibility */
-		if(status == 0) {
-		    if(calcVisibility(&dlImage->dynAttr, pi->records)) {
-			drawImage(pi);
-		    }
-		} else {
-		  /* Result is invalid */
-		    drawColoredRectangle(pi->updateTask,
-		      BlackPixel(display,screenNum));
-		}
-		if(!pR->readAccess) {
-		    drawBlackRectangle(pi->updateTask);
-		}
-	    } else {
-		drawBlackRectangle(pi->updateTask);
-	    }
-	} else if(isStaticDynamic(&dlImage->dynAttr, False) &&
-	  !pi->validCalc) {
-	  /* vis is static and there is no valid image calc */
-	    long status = calculateAndSetImageFrame(pi);
-
-	  /* Draw */
-	    if(status == 0) {
-	      /* Result is valid */
-		drawImage(pi);
-	    } else {
-	      /* Result is invalid */
-		drawColoredRectangle(pi->updateTask,
-		  BlackPixel(display,screenNum));
-	    }
-	} else {
-	    drawWhiteRectangle(pi->updateTask);
-	}
-    } else {
-      /* No channel */
-	if(pi->validCalc) {
-	    long status = calculateAndSetImageFrame(pi);
-
-	  /* Draw */
-	    if(status == 0) {
-	      /* Result is valid */
-		drawImage(pi);
-	    } else {
-	      /* Result is invalid */
-		drawColoredRectangle(pi->updateTask,
-		  BlackPixel(display,screenNum));
-	    }
-	} else {
-	    drawImage(pi);
-	}
-    }
-}
-
-static void drawImage(MedmImage *pi)
-{
-    DisplayInfo *displayInfo = pi->updateTask->displayInfo;
-    DlImage *dlImage = pi->dlElement->structure.image;
-    GIFData *gif = (GIFData *)dlImage->privateData;
-
-    if(gif) {
-	if(pi->animate) {
-	  /* Draw the next image */
-	    if(++gif->curFrame >= gif->nFrames) gif->curFrame = 0;
-	    drawGIF(displayInfo, dlImage, displayInfo->updatePixmap);
-	  /* Reset the time */
-	    updateTaskSetScanRate(pi->updateTask, ANIMATE_TIME(gif));
-	} else {
-	  /* Draw the image */
-	    drawGIF(displayInfo, dlImage, displayInfo->updatePixmap);
-	  /* Reset the time */
-	    updateTaskSetScanRate(pi->updateTask, 0.0);
-	}
-    }
-}
-
-static void imageDestroyCb(XtPointer cd) {
-    MedmImage *pi = (MedmImage *)cd;
-
-    if(pi) {
-	Record **records = pi->records;
-
-	updateTaskSetScanRate(pi->updateTask, 0.0);
-	if(records) {
-	    int i;
-	    for(i=0; i < MAX_CALC_RECORDS; i++) {
-		if(records[i]) medmDestroyRecord(records[i]);
-	    }
-	    free((char *)records);
-	}
-	if(pi->dlElement) pi->dlElement->data = NULL;
-	free((char *)pi);
-    }
-    return;
-}
-
-static void destroyDlImage(DisplayInfo *displayInfo, DlElement *pE)
-{
-    freeGIF(pE->structure.image);
-    genericDestroy(displayInfo, pE);
-}
-
-static void imageGetRecord(XtPointer cd, Record **record, int *count)
-{
-    MedmImage *pi = (MedmImage *)cd;
     int i;
 
-    *count = 0;
-    if(pi && pi->records) {
-	for(i=0; i < MAX_CALC_RECORDS; i++) {
-	    if(pi->records[i]) {
-		record[(*count)++] = pi->records[i];
-	    }
-	}
+    if(!pi) return;
+    imageStopAnimation(pi);
+    if(pi->frames) {
+        for(i = 0; i < pi->frameCount; i++) {
+            if(pi->frames[i]) g_object_unref(pi->frames[i]);
+        }
+        free(pi->frames);
+        pi->frames = NULL;
     }
+    if(pi->delays) {
+        free(pi->delays);
+        pi->delays = NULL;
+    }
+    pi->frameCount = 0;
+    pi->curFrame = 0;
+}
+
+static Boolean imagePixbufSame(GdkPixbuf *a, GdkPixbuf *b)
+{
+    int w, h, nc, rs, y, rowBytes;
+    const guchar *pa, *pb;
+
+    if(!a || !b) return False;
+    if(gdk_pixbuf_get_width(a) != gdk_pixbuf_get_width(b) ||
+       gdk_pixbuf_get_height(a) != gdk_pixbuf_get_height(b) ||
+       gdk_pixbuf_get_n_channels(a) != gdk_pixbuf_get_n_channels(b) ||
+       gdk_pixbuf_get_has_alpha(a) != gdk_pixbuf_get_has_alpha(b) ||
+       gdk_pixbuf_get_bits_per_sample(a) != gdk_pixbuf_get_bits_per_sample(b)) {
+        return False;
+    }
+    w = gdk_pixbuf_get_width(a);
+    h = gdk_pixbuf_get_height(a);
+    nc = gdk_pixbuf_get_n_channels(a);
+    rs = gdk_pixbuf_get_rowstride(a);
+    if(rs != gdk_pixbuf_get_rowstride(b)) return False;
+    rowBytes = w * nc;
+    pa = gdk_pixbuf_read_pixels(a);
+    pb = gdk_pixbuf_read_pixels(b);
+    if(!pa || !pb) return False;
+    for(y = 0; y < h; y++) {
+        if(memcmp(pa + (size_t)y * rs, pb + (size_t)y * rs,
+                  (size_t)rowBytes) != 0) {
+            return False;
+        }
+    }
+    return True;
+}
+
+/* Parse the GIF block structure to count all image frames and their delays.
+   GdkPixbufAnimation does not expose frame count and loops forever, so we
+   need the original GIF frame count to preserve duplicate frames and to stop
+   after the real end of the animation. */
+static Boolean gifSkipSubBlocks(const guint8 *data, gsize len, gsize *pos)
+{
+    while(*pos < len) {
+        guint8 n = data[(*pos)++];
+        if(n == 0) return True;
+        if(*pos + n > len) return False;
+        *pos += n;
+    }
+    return False;
+}
+
+static int gifParseInfo(const guint8 *data, gsize len, int **delaysOut)
+{
+    gsize pos;
+    int frames = 0, cap = 0, pendingDelay = 0;
+    int *delays = NULL;
+
+    if(delaysOut) *delaysOut = NULL;
+    if(!data || len < 13) return -1;
+    if(memcmp(data, "GIF87a", 6) != 0 && memcmp(data, "GIF89a", 6) != 0)
+        return -1;
+    {
+        guint8 packed = data[10];
+        pos = 13;
+        if(packed & 0x80) {
+            gsize gct = 3 * (gsize)(1u << ((packed & 0x07) + 1));
+            if(pos + gct > len) return -1;
+            pos += gct;
+        }
+    }
+    while(pos < len) {
+        guint8 b = data[pos++];
+        if(b == 0x3B) break;              /* trailer */
+        if(b == 0x21) {                   /* extension */
+            guint8 label;
+            if(pos >= len) break;
+            label = data[pos++];
+            if(label == 0xF9) {           /* graphic control */
+                if(pos + 4 <= len && data[pos] == 4) {
+                    /* GCE data: packed flags, delay lo, delay hi, trans idx */
+                    pendingDelay = (int)data[pos + 2] |
+                                   ((int)data[pos + 3] << 8);
+                    pos += 5;
+                    if(pos < len && data[pos] == 0) pos++;
+                    else if(!gifSkipSubBlocks(data, len, &pos)) break;
+                } else if(!gifSkipSubBlocks(data, len, &pos)) {
+                    break;
+                }
+            } else {
+                if(!gifSkipSubBlocks(data, len, &pos)) break;
+            }
+            continue;
+        }
+        if(b == 0x2C) {                   /* image descriptor */
+            guint8 packed;
+            gsize lct = 0;
+            if(pos + 9 > len) break;
+            packed = data[pos + 8];
+            pos += 9;
+            if(packed & 0x80) {
+                lct = 3 * (gsize)(1u << ((packed & 0x07) + 1));
+                if(pos + lct > len) break;
+                pos += lct;
+            }
+            if(pos >= len) break;
+            pos++;                        /* LZW minimum code size */
+            if(!gifSkipSubBlocks(data, len, &pos)) break;
+            if(delaysOut) {
+                if(frames >= cap) {
+                    int newCap = cap ? cap * 2 : 8;
+                    int *nd = (int *)realloc(delays,
+                        (size_t)newCap * sizeof(int));
+                    if(!nd) {
+                        free(delays);
+                        *delaysOut = NULL;
+                        return -1;
+                    }
+                    delays = nd;
+                    cap = newCap;
+                }
+                delays[frames] = pendingDelay;
+            }
+            frames++;
+            pendingDelay = 0;
+            continue;
+        }
+        break;
+    }
+    if(delaysOut) *delaysOut = delays;
+    return frames;
+}
+
+static Boolean imageReadStreamData(const char *path, const char *imageName,
+                                   guint8 **dataOut, gsize *lenOut)
+{
+    *dataOut = NULL;
+    *lenOut = 0;
+    if(strcmp(imageName, "-") == 0) {
+        GByteArray *ba = g_byte_array_new();
+        guint8 buf[4096];
+        size_t n;
+        while((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+            g_byte_array_append(ba, buf, (guint)n);
+        }
+        *lenOut = ba->len;
+        *dataOut = g_byte_array_free(ba, FALSE);
+        return True;
+    }
+    {
+        gchar *contents = NULL;
+        GError *error = NULL;
+        if(!g_file_get_contents(path, &contents, lenOut, &error)) {
+            medmPostMsg(1, "executeDlImage: Cannot load image \"%s\": %s\n",
+                        path, error ? error->message : "unknown error");
+            if(error) g_error_free(error);
+            return False;
+        }
+        *dataOut = (guint8 *)contents;
+        return True;
+    }
+}
+
+/* Decode a GIF animation into individual frame pixbufs and delays (ms),
+ * using GdkPixbufAnimation from memory.  The GIF block parser supplies the
+ * exact frame count/delays (preserving duplicate frames and stdin input). */
+static Boolean imageLoad(MedmImage *pi, DlImage *dlImage)
+{
+    char *path = NULL;
+    char displayPath[PATH_MAX];
+    GError *error = NULL;
+    GdkPixbufAnimation *anim = NULL;
+    GdkPixbufAnimationIter *iter = NULL;
+    GdkPixbuf *firstRef = NULL;
+    gint64 elapsedMs = 0;
+    guint8 *gifData = NULL;
+    gsize gifLen = 0;
+    int *gifDelays = NULL;
+    int gifFrames = 0;
+    Boolean ok = False;
+
+    if(!dlImage->imageName[0]) return False;
+    if(pi->frames && !strcmp(pi->loadedName, dlImage->imageName)) return True;
+    imageFreeFrames(pi);
+    pi->loadedName[0] = '\0';
+
+    if(strcmp(dlImage->imageName, "-") == 0) {
+        snprintf(displayPath, sizeof(displayPath), "<stdin>");
+    } else {
+        path = imageFindFile(dlImage->imageName, pi->displayInfo);
+        if(!path) {
+            medmPostMsg(1, "executeDlImage: Cannot find image file \"%s\"\n",
+                        dlImage->imageName);
+            return False;
+        }
+        snprintf(displayPath, sizeof(displayPath), "%s", path);
+    }
+    if(!imageReadStreamData(path, dlImage->imageName, &gifData, &gifLen)) {
+        return False;
+    }
+    /* GdkPixbuf supports additional image formats beyond GIF.  Use the GIF
+       block parser only for GIF files (it provides exact frame count/delays
+       while preserving duplicate frames); let GdkPixbuf decode anything else
+       and report errors for unreadable data. */
+    if(gifLen >= 6 && (memcmp(gifData, "GIF87a", 6) == 0 ||
+                       memcmp(gifData, "GIF89a", 6) == 0)) {
+        gifFrames = gifParseInfo(gifData, gifLen, &gifDelays);
+        if(gifFrames < 1) gifFrames = 0;
+    } else {
+        gifFrames = 0;
+    }
+    if(!gifData || gifLen == 0) {
+        medmPostMsg(1, "executeDlImage: Cannot load image \"%s\": empty file\n",
+                    displayPath);
+        free(gifDelays);
+        g_free(gifData);
+        return False;
+    }
+    {
+        GInputStream *mem = g_memory_input_stream_new_from_data(gifData,
+                                                               (gssize)gifLen,
+                                                               NULL);
+        if(mem) {
+            anim = gdk_pixbuf_animation_new_from_stream(mem, NULL, &error);
+            g_object_unref(mem);
+        }
+    }
+    if(!anim) {
+        medmPostMsg(1, "executeDlImage: Cannot load image \"%s\": %s\n",
+                    displayPath, error ? error->message : "unknown error");
+        if(error) g_error_free(error);
+        free(gifDelays);
+        g_free(gifData);
+        return False;
+    }
+
+    if(gdk_pixbuf_animation_is_static_image(anim)) {
+        GdkPixbuf *pb = gdk_pixbuf_animation_get_static_image(anim);
+        if(pb) {
+            pi->frames = (GdkPixbuf **)calloc(1, sizeof(GdkPixbuf *));
+            pi->delays = (int *)calloc(1, sizeof(int));
+            if(pi->frames && pi->delays) {
+                pi->frames[0] = gdk_pixbuf_copy(pb);
+                if(pi->frames[0]) {
+                    pi->delays[0] = 1000;
+                    pi->frameCount = 1;
+                    ok = True;
+                }
+            }
+        }
+    } else {
+        GTimeVal tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        iter = gdk_pixbuf_animation_get_iter(anim, &tv);
+        if(iter) {
+            int capacity = gifFrames > 8 ? gifFrames : 8;
+            int maxFrames = gifFrames > 0 ? gifFrames : 1024;
+            int i;
+            pi->frames = (GdkPixbuf **)calloc((size_t)capacity,
+                                              sizeof(GdkPixbuf *));
+            pi->delays = (int *)calloc((size_t)capacity, sizeof(int));
+            if(pi->frames && pi->delays) {
+                for(i = 0; i < maxFrames; i++) {
+                    GdkPixbuf *pb = gdk_pixbuf_animation_iter_get_pixbuf(iter);
+                    GdkPixbuf *copy;
+                    int delay;
+                    GTimeVal next;
+                    if(!pb) break;
+                    copy = gdk_pixbuf_copy(pb);
+                    if(!copy) break;
+                    if(i == 0) {
+                        firstRef = g_object_ref(copy);
+                    } else if(gifFrames <= 0 && firstRef &&
+                              imagePixbufSame(copy, firstRef)) {
+                        g_object_unref(copy);
+                        break;
+                    }
+                    if(i >= capacity) {
+                        int newCap = capacity * 2;
+                        GdkPixbuf **nf = (GdkPixbuf **)realloc(pi->frames,
+                            (size_t)newCap * sizeof(GdkPixbuf *));
+                        int *nd = (int *)realloc(pi->delays,
+                            (size_t)newCap * sizeof(int));
+                        if(!nf || !nd) {
+                            if(nf) pi->frames = nf;
+                            if(nd) pi->delays = nd;
+                            g_object_unref(copy);
+                            break;
+                        }
+                        pi->frames = nf;
+                        pi->delays = nd;
+                        capacity = newCap;
+                    }
+                    if(gifDelays && i < gifFrames && gifDelays[i] > 0)
+                        delay = gifDelays[i] * 10;
+                    else {
+                        delay = gdk_pixbuf_animation_iter_get_delay_time(iter);
+                        if(delay <= 0) delay = 1000; /* original default 1 sec */
+                    }
+                    pi->frames[pi->frameCount] = copy;
+                    pi->delays[pi->frameCount] = delay;
+                    pi->frameCount++;
+                    elapsedMs += delay;
+                    next.tv_sec = (glong)(elapsedMs / 1000);
+                    next.tv_usec = (glong)((elapsedMs % 1000) * 1000);
+                    gdk_pixbuf_animation_iter_advance(iter, &next);
+                }
+                if(pi->frameCount > 0) ok = True;
+            }
+            if(firstRef) g_object_unref(firstRef);
+            g_object_unref(iter);
+        }
+    }
+    g_object_unref(anim);
+    free(gifDelays);
+    g_free(gifData);
+    if(ok) {
+        strncpy(pi->loadedName, dlImage->imageName, MAX_TOKEN_LENGTH - 1);
+        pi->loadedName[MAX_TOKEN_LENGTH - 1] = '\0';
+        pi->curFrame = 0;
+    } else {
+        imageFreeFrames(pi);
+    }
+    return ok;
+}
+
+static gboolean imageAnimationCb(gpointer data)
+{
+    MedmImage *pi = (MedmImage *)data;
+    int delay;
+
+    if(!pi) return G_SOURCE_REMOVE;
+    pi->animSource = 0;
+    if(!pi->dlElement || !pi->displayInfo ||
+       pi->displayInfo->traversalMode != DL_EXECUTE || !pi->animate ||
+       pi->frameCount <= 1) {
+        return G_SOURCE_REMOVE;
+    }
+    pi->curFrame++;
+    if(pi->curFrame >= pi->frameCount) pi->curFrame = 0;
+    medmRequestRedraw(pi->displayInfo);
+    delay = (pi->delays && pi->curFrame >= 0 &&
+             pi->curFrame < pi->frameCount) ? pi->delays[pi->curFrame] : 1000;
+    if(delay <= 0) delay = 1000;
+    pi->animSource = medmAddTimeout((guint)delay, imageAnimationCb, pi);
+    return G_SOURCE_REMOVE;
+}
+
+static void imageStartAnimation(MedmImage *pi)
+{
+    int delay;
+
+    if(!pi || !pi->animate || pi->frameCount <= 1 || pi->animSource) return;
+    delay = (pi->delays && pi->curFrame >= 0 &&
+             pi->curFrame < pi->frameCount) ? pi->delays[pi->curFrame] : 1000;
+    if(delay <= 0) delay = 1000;
+    pi->animSource = medmAddTimeout((guint)delay, imageAnimationCb, pi);
+}
+
+static long calculateAndSetImageFrame(MedmImage *pi)
+{
+    Record *pR;
+    DlImage *dlImage;
+    int i;
+    long status;
+    double result = 0.0;
+
+    if(!pi || !pi->dlElement) return 1;
+    pR = pi->records ? pi->records[0] : NULL;
+    dlImage = pi->dlElement->structure.image;
+
+    if(!pi->animate) {
+        if(!*dlImage->calc) {
+            result = 0.0;
+            status = 0;
+        } else if(!pi->validCalc) {
+            status = 1;
+        } else {
+            double valueArray[MAX_CALC_INPUTS];
+            Record **records = pi->records;
+            DlDynamicAttribute *attr = &dlImage->dynAttr;
+
+            if(records) {
+                for(i = 0; i < MAX_CALC_RECORDS; i++) {
+                    if(*attr->chan[i] && records[i] &&
+                       records[i]->connected) {
+                        valueArray[i] = records[i]->value;
+                    } else {
+                        valueArray[i] = 0.0;
+                    }
+                }
+                valueArray[4] = 0.0;
+                valueArray[5] = 0.0;
+                if(pR) {
+                    valueArray[6] = pR->elementCount;
+                    valueArray[7] = pR->hopr;
+                    valueArray[8] = pR->status;
+                    valueArray[9] = pR->severity;
+                    valueArray[10] = pR->precision;
+                    valueArray[11] = pR->lopr;
+                } else {
+                    for(i = 6; i < 12; i++) valueArray[i] = 0.0;
+                }
+            } else {
+                for(i = 0; i < 12; i++) valueArray[i] = 0.0;
+            }
+            status = calcPerform(valueArray, &result, pi->post);
+            if(!status && pi->frameCount > 0) {
+                if(result < 0.0) pi->curFrame = 0;
+                else if(result > pi->frameCount - 1)
+                    pi->curFrame = pi->frameCount - 1;
+                else {
+                    int frame = (int)(result + 0.5);
+                    if(frame < 0) frame = 0;
+                    if(frame >= pi->frameCount) frame = pi->frameCount - 1;
+                    pi->curFrame = frame;
+                }
+            }
+        }
+    } else {
+        status = 0;
+    }
+    return status;
 }
 
 static void imageUpdateValueCb(XtPointer cd)
 {
-    MedmImage *pi = (MedmImage *)((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pi->updateTask);
-}
-
-/* Function which handles creation (and initial display) of images.
-   It pops up file selection dialog and waits for the response (0 = No
-   response, 1 = OK, 2 = Cancel) */
-DlElement* handleImageCreate()
-{
-    DlElement *dlElement = NULL;
-    XEvent event;
-    static int response = 0;     /* Keep it off the stack */
-
-    if(!(dlElement = createDlImage(NULL))) return dlElement;
-
-  /* Create or manage the file selection dialog */
-    if(imageNameFSD == NULL) {
-	int n;
-	Arg args[10];
-	XmString gifDirMask = XmStringCreateLocalized("*.gif");
-
-	n = 0;
-	XtSetArg(args[n],XmNdirMask,gifDirMask); n++;
-	XtSetArg(args[n],XmNdialogStyle,XmDIALOG_FULL_APPLICATION_MODAL); n++;
-	XtSetArg(args[n],XmNdeleteResponse,XmDO_NOTHING); n++;
-	imageNameFSD = XmCreateFileSelectionDialog(resourceMW,"imageNameFSD",args,n);
-	XtAddCallback(imageNameFSD,XmNokCallback,imageFileSelectionCb,&response);
-	XtAddCallback(imageNameFSD,XmNcancelCallback,imageFileSelectionCb,&response);
-        {
-          /* Modify the window manager menu "close" callback */
-          Atom wm_delete_window;
-          wm_delete_window = XmInternAtom(XtDisplay(resourceMW),"WM_DELETE_WINDOW",False);
-          XmAddWMProtocolCallback(XtParent(imageNameFSD),wm_delete_window,imageFileSelectionCb,&response);
-        }
-	XtManageChild(imageNameFSD);
-	XmStringFree(gifDirMask);
-    } else {
-	XtManageChild(imageNameFSD);
-    }
-
-  /* This routine is called by handleRectangularCreates. We need to
-     stay in this routine until the filename is chosen so the
-     succeeding processing will be meaningful */
-    while(!response || XtAppPending(appContext)) {
-	XtAppNextEvent(appContext,&event);
-	XtDispatchEvent(&event);
-    }
-
-  /* Check response */
-    if(response == 2) {
-      /* Cancel */
-	destroyDlImage(currentDisplayInfo, dlElement);
-	dlElement = NULL;
-    } else {
-      /* OK */
-	DlImage *dlImage = dlElement->structure.image;
-
-      /* Set the globalResourceBundle so inheritValues will work in
-         the succeeding processing */
-	dlImage->imageType = GIF_IMAGE;
-	strcpy(dlImage->imageName, imageName);
-    }
-
-    return dlElement;
-}
-
-static void imageFileSelectionCb(Widget w, XtPointer clientData,
-  XtPointer callData)
-{
-    int *response = (int *)clientData;
-    XmFileSelectionBoxCallbackStruct *cbs =
-      (XmFileSelectionBoxCallbackStruct *)callData;
-
-    switch(cbs->reason){
-    case XmCR_CANCEL:
-	XtUnmanageChild(w);
-	*response = 2;
-	break;
-    case XmCR_OK:
-	if(cbs->value != NULL) {
-	    char *fullPathName, *dirName;
-	    int dirLength;
-
-	    *response = 1;
-	    XmStringGetLtoR(cbs->value, XmFONTLIST_DEFAULT_TAG, &fullPathName);
-	    XmStringGetLtoR(cbs->dir, XmSTRING_DEFAULT_CHARSET, &dirName);
-	    dirLength = strlen(dirName);
-#ifndef VMS
-	  /* Copy the file name starting after the directory part */
-	    strncpy(imageName, fullPathName + dirLength, MAX_TOKEN_LENGTH);
-#else
-	  /* Copy the whole file name */
-	    strncpy(imageName, fullPathName, MAX_TOKEN_LENGTH);
-#endif
-	    imageName[MAX_TOKEN_LENGTH-1] = '\0';
-	    XtFree(fullPathName);
-	    XtUnmanageChild(w);
-	} else {
-	    *response = 2;
-	}
-	break;
-    case XmCR_PROTOCOLS:
-	*response = 2;
-	break;
-    default:
-	*response = 2;
-	break;
-    }
-}
-
-static void imageUpdateGraphicalInfoCb(XtPointer cd)
-{
-#if 0
     Record *pR = (Record *)cd;
     MedmImage *pi = (MedmImage *)pR->clientData;
-    updateTaskMarkUpdate(pi->updateTask);
-#endif
+    if(pi && pi->displayInfo) medmRequestRedraw(pi->displayInfo);
+}
+
+void executeDlImage(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlImage *dlImage;
+    MedmImage *pi;
+
+    if(!displayInfo || !dlElement) return;
+    dlImage = dlElement->structure.image;
+    if(dlElement->hidden) return;
+
+    if(dlElement->data) {
+        pi = (MedmImage *)dlElement->data;
+        pi->displayInfo = displayInfo;
+    } else {
+        pi = (MedmImage *)calloc(1, sizeof(MedmImage));
+        if(!pi) {
+            medmPrintf(1, "\nexecuteDlImage: Memory allocation error\n");
+            return;
+        }
+        dlElement->data = (void *)pi;
+        pi->dlElement = dlElement;
+        pi->displayInfo = displayInfo;
+    }
+
+    imageStopAnimation(pi);
+    pi->animate = False;
+    pi->validCalc = False;
+    pi->post[0] = '\0';
+    pi->curFrame = 0;
+
+    if(dlImage->imageType == GIF_IMAGE) {
+        imageLoad(pi, dlImage);
+    } else {
+        imageFreeFrames(pi);
+        pi->loadedName[0] = '\0';
+    }
+
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        Boolean hasChan = (*dlImage->dynAttr.chan[0] != '\0') ? True : False;
+
+        if(pi->frameCount <= 1 && !hasChan) {
+            /* Unanimated, non-dynamic image: static. */
+            dlElement->updateType = STATIC_GRAPHIC;
+        } else {
+            dlElement->updateType = DYNAMIC_GRAPHIC;
+            if(!*dlImage->calc) {
+                if(pi->frameCount > 1) pi->animate = True;
+                pi->validCalc = False;
+            } else {
+                short errnum = 0;
+                long status = postfix(dlImage->calc, pi->post, &errnum);
+                if(status) {
+                    medmPostMsg(1, "executeDlImage:\n"
+                        "  Invalid calc expression [error %d]: %s\n"
+                        "  for %s\n",
+                        (int)errnum, dlImage->calc, dlImage->dynAttr.chan[0]);
+                    pi->post[0] = '\0';
+                    pi->validCalc = False;
+                } else {
+                    pi->validCalc = True;
+                }
+            }
+
+            if(hasChan &&
+               (!isStaticDynamic(&dlImage->dynAttr, False) || pi->validCalc)) {
+                if(!pi->records) {
+                    int i;
+                    pi->records = medmAllocateDynamicRecords(
+                        &dlImage->dynAttr, imageUpdateValueCb, NULL,
+                        (XtPointer)pi);
+                    calcPostfix(&dlImage->dynAttr);
+                    setDynamicAttrMonitorFlags(&dlImage->dynAttr,
+                                               pi->records);
+                    if(pi->validCalc && pi->records) {
+                        for(i = 0; i < MAX_CALC_RECORDS; i++) {
+                            if(i == 0) {
+                                if(calcUsesStatus(dlImage->calc) &&
+                                   pi->records[i]) {
+                                    pi->records[i]->monitorStatusChanged = True;
+                                }
+                                if(calcUsesSeverity(dlImage->calc) &&
+                                   pi->records[i]) {
+                                    pi->records[i]->monitorSeverityChanged = True;
+                                }
+                            }
+                            if(pi->records[i]) {
+                                pi->records[i]->monitorValueChanged = True;
+                            }
+                        }
+                    }
+                }
+            }
+            if(pi->animate) imageStartAnimation(pi);
+        }
+    } else {
+        dlElement->updateType = STATIC_GRAPHIC;
+    }
+    medmRequestRedraw(displayInfo);
+}
+
+void hideDlImage(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    hideDrawnElement(displayInfo, dlElement);
+}
+
+static void imageFillRect(cairo_t *cr, DlObject *obj,
+                          double r, double g, double b)
+{
+    cairo_save(cr);
+    cairo_set_source_rgb(cr, r, g, b);
+    cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static void imageDrawPixbuf(cairo_t *cr, DlObject *obj, GdkPixbuf *pixbuf)
+{
+    int pw, ph;
+
+    if(!pixbuf) return;
+    pw = gdk_pixbuf_get_width(pixbuf);
+    ph = gdk_pixbuf_get_height(pixbuf);
+    if(pw > 0 && ph > 0 && obj->width > 0 && obj->height > 0) {
+        cairo_save(cr);
+        cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+        cairo_clip(cr);
+        cairo_translate(cr, obj->x, obj->y);
+        cairo_scale(cr, (double)obj->width / (double)pw,
+                        (double)obj->height / (double)ph);
+        gdk_cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    }
+}
+
+static void imageDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                             cairo_t *cr)
+{
+    DlImage *dlImage;
+    MedmImage *pi;
+    DlObject *obj;
+    DlDynamicAttribute *attr;
+    GdkPixbuf *pixbuf = NULL;
+    Boolean localPixbuf = False;
+
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlImage = dlElement->structure.image;
+    pi = (MedmImage *)dlElement->data;
+    obj = &dlImage->object;
+    attr = &dlImage->dynAttr;
+
+    if(!pi) {
+        /* Edit mode before execute data exists. */
+        static MedmImage preview;
+        char *path;
+        memset(&preview, 0, sizeof(preview));
+        preview.dlElement = dlElement;
+        preview.displayInfo = displayInfo;
+        pi = &preview;
+        path = imageFindFile(dlImage->imageName, displayInfo);
+        if(path) {
+            pixbuf = gdk_pixbuf_new_from_file(path, NULL);
+            localPixbuf = True;
+        }
+    } else {
+        if(dlImage->imageType == GIF_IMAGE && !pi->frames) {
+            imageLoad(pi, dlImage);
+        }
+        if(displayInfo->traversalMode == DL_EXECUTE) {
+            Boolean hasChan = (*attr->chan[0] != '\0') ? True : False;
+
+            if(hasChan) {
+                if(isConnected(pi->records)) {
+                    Record *pR = pi->records ? pi->records[0] : NULL;
+                    if(pR && pR->readAccess) {
+                        long status = calculateAndSetImageFrame(pi);
+                        if(status == 0) {
+                            if(!calcVisibility(attr, pi->records)) return;
+                        } else {
+                            imageFillRect(cr, obj, 0.0, 0.0, 0.0);
+                            return;
+                        }
+                    } else {
+                        imageFillRect(cr, obj, 0.0, 0.0, 0.0);
+                        return;
+                    }
+                } else if(isStaticDynamic(attr, False) && !pi->validCalc) {
+                    long status = calculateAndSetImageFrame(pi);
+                    if(status != 0) {
+                        imageFillRect(cr, obj, 0.0, 0.0, 0.0);
+                        return;
+                    }
+                } else {
+                    imageFillRect(cr, obj, 1.0, 1.0, 1.0);
+                    return;
+                }
+            } else if(pi->validCalc) {
+                long status = calculateAndSetImageFrame(pi);
+                if(status != 0) {
+                    imageFillRect(cr, obj, 0.0, 0.0, 0.0);
+                    return;
+                }
+            }
+        }
+        if(pi->frames && pi->frameCount > 0) {
+            int idx = pi->curFrame;
+            if(idx < 0 || idx >= pi->frameCount) idx = 0;
+            pixbuf = pi->frames[idx];
+        }
+    }
+    if(!pixbuf) return;
+    imageDrawPixbuf(cr, obj, pixbuf);
+    if(localPixbuf) g_object_unref(pixbuf);
+}
+
+static void imageCleanup(DlElement *dlElement)
+{
+    MedmImage *pi;
+
+    if(!dlElement) return;
+    pi = (MedmImage *)dlElement->data;
+    if(pi) {
+        int i;
+        imageFreeFrames(pi);
+        if(pi->records) {
+            for(i = 0; i < MAX_CALC_RECORDS; i++) {
+                if(pi->records[i]) medmDestroyRecord(pi->records[i]);
+            }
+            free((char *)pi->records);
+        }
+        dlElement->data = NULL;
+        free((char *)pi);
+    }
+    dlElement->widget = NULL;
+}
+
+static void imageDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlImage *dlImage;
+
+    if(!dlElement) return;
+    dlImage = dlElement->structure.image;
+    imageCleanup(dlElement);
+    if(dlImage->privateData) dlImage->privateData = NULL;
+    free((char *)dlImage);
+    destroyDlElement(displayInfo, dlElement);
 }
 
 static void imageScale(DlElement *dlElement, int xOffset, int yOffset)
 {
     DlImage *dlImage = dlElement->structure.image;
-    int width, height, oldWidth, oldHeight;
+    int width, height;
 
-    oldWidth = dlImage->object.width;
-    width = MAX(oldWidth + xOffset, 1);
+    width = MAX((int)dlImage->object.width + xOffset, 1);
     dlImage->object.width = width;
-    oldHeight = dlImage->object.height;
-    height = MAX(oldHeight + yOffset, 1);
+    height = MAX((int)dlImage->object.height + yOffset, 1);
     dlImage->object.height = height;
-    if(width != oldWidth || height != oldHeight) {
-	resizeGIF(dlImage);
-    }
 }
 
 DlElement *createDlImage(DlElement *pE)
@@ -529,12 +835,10 @@ DlElement *createDlImage(DlElement *pE)
     if(!dlImage) return 0;
     if(pE) {
 	*dlImage = *pE->structure.image;
-      /* Make copies of the data pointed to by privateData */
-	copyGIF(dlImage,dlImage);
+        dlImage->privateData = NULL;
     } else {
 	objectAttributeInit(&(dlImage->object));
 	dynamicAttributeInit(&(dlImage->dynAttr));
-	dlImage->calc[0] = '\0';
 	dlImage->calc[0] = '\0';
 	dlImage->imageType = NO_IMAGE;
 	dlImage->imageName[0] = '\0';
@@ -545,7 +849,6 @@ DlElement *createDlImage(DlElement *pE)
       &imageDlDispatchTable))) {
 	free(dlImage);
     }
-
     return(dlElement);
 }
 
@@ -574,7 +877,6 @@ DlElement *parseImage(DisplayInfo *displayInfo)
 		else if(!strcmp(token,"gif"))
 		  dlImage->imageType = GIF_IMAGE;
 		else if(!strcmp(token,"tiff"))
-		/* KE: There is no TIFF capability */
 		  dlImage->imageType = TIFF_IMAGE;
 	    } else if(!strcmp(token,"image name")) {
 		getToken(displayInfo,token);
@@ -600,16 +902,11 @@ DlElement *parseImage(DisplayInfo *displayInfo)
     } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
       && (tokenType != T_EOF) );
 
-  /* Just to be safe, initialize the privateData member separately */
     dlImage->privateData = NULL;
-
     return dlElement;
 }
 
-void writeDlImage(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+void writeDlImage(FILE *stream, DlElement *dlElement, int level)
 {
     int i;
     char indent[16];
@@ -662,72 +959,4 @@ static void imageGetValues(ResourceBundle *pRCB, DlElement *pE)
       CHAN_C_RC,     &(dlImage->dynAttr.chan[2]),
       CHAN_D_RC,     &(dlImage->dynAttr.chan[3]),
       -1);
-}
-
-static long calculateAndSetImageFrame(MedmImage *pi)
-{
-    Record *pR = pi->records?pi->records[0]:NULL;
-    DlImage *dlImage = pi->dlElement->structure.image;
-    GIFData *gif = (GIFData *)dlImage->privateData;
-    int i;
-    long status;
-    double result;
-
-    if(!pi->animate) {
-      /* Determine the result of the calculation */
-	if(!*dlImage->calc) {
-	  /* calc string is empty */
-	    result = 0;
-	    status = 0;
-	} else if(!pi->validCalc) {
-	  /* calc string is invalid */
-	    status = 1;
-	} else {
-	    double valueArray[MAX_CALC_INPUTS];
-	    Record **records = pi->records;
-	    DlDynamicAttribute *attr = &dlImage->dynAttr;
-
-	  /* Fill in the input array */
-	    if(records) {
-	      /* There are valid records */
-		for(i=0; i < MAX_CALC_RECORDS; i++) {
-		    if(*attr->chan[i] && records[i]->connected) {
-			valueArray[i] = records[i]->value;
-		    } else {
-			valueArray[i] = 0.0;
-		    }
-		}
-		valueArray[4] = 0.0;              /* E: Reserved */
-		valueArray[5] = 0.0;              /* F: Reserved */
-		valueArray[6] = pR->elementCount; /* G: count */
-		valueArray[7] = pR->hopr;         /* H: hopr */
-		valueArray[8] = pR->status;       /* I: status */
-		valueArray[9] = pR->severity;     /* J: severity */
-		valueArray[10] = pR->precision;   /* K: precision */
-		valueArray[11] = pR->lopr;        /* L: lopr */
-	    } else {
-	      /* Use all zeros */
-		for(i=0; i<12; i++) {
-		    valueArray[i] = 0.0;
-		}
-	    }
-
-	  /* Perform the calculation */
-	    status = calcPerform(valueArray, &result, pi->post);
-	    if(!status) {
-	      /* Result is valid, convert to frame number */
-		if(gif) {
-		    if(result < 0.0) gif->curFrame = 0;
-		    else if(result > gif->nFrames-1)
-		      gif->curFrame = gif->nFrames-1;
-		    else gif->curFrame = (int)(result +.5);
-		}
-	    }
-	}
-    } else {
-      /* Result is always valid for animate */
-	status = 0;
-    }
-
-    return status;
 }

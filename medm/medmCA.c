@@ -36,6 +36,7 @@
 
 #include "envDefs.h" /* Must be before medm.h for WIN32 */
 #include "medm.h"
+#include <time.h>
 
 typedef struct
 {
@@ -57,9 +58,12 @@ static PvInfo *pvInfo = NULL;
 static DlElement *pvInfoElement = NULL;
 static int nPvInfoCbs = 0;
 static int nPvInfoPvs = 0;
-static XtIntervalId pvInfoTimeoutId;
+static guint pvInfoTimeoutId = 0;
 static Boolean pvInfoTimerOn = False;
 static unsigned long pvInfoTime;
+static GtkWidget *medmPvInfoWindow = NULL;
+static GtkTextBuffer *medmPvInfoBuffer = NULL;
+static DisplayInfo *pvInfoDisplay = NULL;
 
 static void pvInfoDescGetCb(struct event_handler_args args);
 #if defined(DBR_CLASS_NAME) && DO_RTYP
@@ -67,14 +71,26 @@ static void pvInfoRtypGetCb(struct event_handler_args args);
 #endif
 static void pvInfoTimeGetCb(struct event_handler_args args);
 static void pvInfoWriteInfo(void);
-static void pvInfoTimeout(XtPointer cd, XtIntervalId *id);
+static void pvInfoScheduleWrite(void);
+static gboolean pvInfoWriteInfoIdle(gpointer cd);
+static gboolean pvInfoTimeoutCb(gpointer cd);
+static int medmCollectPvRecords(DlElement *el, Record **out, int maxOut);
+int medmCollectElementPvRecords(DlElement *el, Record **out, int maxOut)
+{
+    return medmCollectPvRecords(el, out, maxOut);
+}
+
+static gboolean medmPvInfoCloseRequest(GtkWindow *window, gpointer data);
 static void medmConnectEventCb(struct connection_handler_args);
 static void medmUpdateGraphicalInfoCb(struct event_handler_args args);
 static void medmUpdateChannelCb(struct event_handler_args args);
 static void medmReplaceAccessRightsEventCb(
                                            struct access_rights_handler_args args);
 static void medmCAFdRegistrationCb(void *dummy, int fd, int condition);
-static void medmProcessCA(XtPointer, int *, XtInputId *);
+static void medmProcessCA(void);
+static gboolean medmCAInputCb(GIOChannel *channel, GIOCondition condition,
+                              gpointer data);
+static gboolean medmCAPollCb(gpointer data);
 static int caTaskInit();
 static void caTaskDelete();
 static int caAdd(char *name, Record *pr);
@@ -207,7 +223,9 @@ void retryConnections(void)
   if (caTask.channelCount == caTask.channelConnected)
     {
       medmPostMsg(1, "retryConnections: All channels are connected\n");
-      XBell(display, 50);
+      if(gdk_display_get_default()) {
+          gdk_display_beep(gdk_display_get_default());
+      }
       return;
     }
 #endif
@@ -321,9 +339,8 @@ static void medmCAExceptionHandlerCb(struct exception_handler_args args)
 int medmCAInitialize()
 {
   int status;
-  /*
-   * add CA's fd to X
-   */
+
+  /* Add CA's file descriptors to the GLib main context */
   status = ca_add_fd_registration(medmCAFdRegistrationCb, NULL);
   if (status != ECA_NORMAL)
     return status;
@@ -333,6 +350,9 @@ int medmCAInitialize()
     return status;
 
   status = caTaskInit();
+
+  /* Periodic poll to service CA timers/searches */
+  g_timeout_add(100, medmCAPollCb, NULL);
   return status;
 }
 
@@ -378,20 +398,33 @@ void medmCATerminate()
   caTaskDelete();
 }
 
+static gboolean medmCAInputCb(GIOChannel *channel, GIOCondition condition,
+                              gpointer data)
+{
+  UNREFERENCED(channel);
+  UNREFERENCED(data);
+  if(condition & (G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
+      medmProcessCA();
+  }
+  return TRUE;
+}
+
+static gboolean medmCAPollCb(gpointer data)
+{
+  UNREFERENCED(data);
+  ca_poll();
+  return TRUE;
+}
+
 static void medmCAFdRegistrationCb(void *user, int fd, int opened)
 {
   int currentNumInps;
 
 #define NUM_INITIAL_FDS 100
-#ifdef WIN32
-  intptr_t inputReadMask = XtInputReadWinsock;
-#else
-  intptr_t inputReadMask = XtInputReadMask;
-#endif
 
   typedef struct
   {
-    XtInputId inputId;
+    guint inputId;
     int fd;
   } InputIdAndFd;
   static InputIdAndFd *inp = NULL;
@@ -410,16 +443,18 @@ static void medmCAFdRegistrationCb(void *user, int fd, int opened)
 
   if (opened)
     {
+      GIOChannel *channel;
       /* Add new fd */
       if (numInps < maxInps - 1)
         {
-
           inp[numInps].fd = fd;
-          inp[numInps].inputId = XtAppAddInput(appContext, fd,
-                                               (XtPointer)inputReadMask,
-                                               medmProcessCA, (XtPointer)NULL);
+          channel = g_io_channel_unix_new(fd);
+          inp[numInps].inputId = g_io_add_watch(channel,
+              G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL,
+              medmCAInputCb, NULL);
+          g_io_channel_unref(channel);
 #if DEBUG_INPUT_ID
-          print("medmCAFdRegistrationCb: Add fd=%d inpid=%lx\n",
+          print("medmCAFdRegistrationCb: Add fd=%d inpid=%x\n",
                 inp[numInps].fd, inp[numInps].inputId);
 #endif
           numInps++;
@@ -429,18 +464,15 @@ static void medmCAFdRegistrationCb(void *user, int fd, int opened)
           medmPostMsg(0, "dmRegisterCA: info: realloc-ing input fd's array");
 
           maxInps = 2 * maxInps;
-#if defined(__cplusplus) && !defined(__GNUG__)
-          inp = (InputIdAndFd *)realloc((malloc_t)inp,
-                                        maxInps * sizeof(InputIdAndFd));
-#else
           inp = (InputIdAndFd *)realloc(inp, maxInps * sizeof(InputIdAndFd));
-#endif
           inp[numInps].fd = fd;
-          inp[numInps].inputId = XtAppAddInput(appContext, fd,
-                                               (XtPointer)inputReadMask,
-                                               medmProcessCA, (XtPointer)NULL);
+          channel = g_io_channel_unix_new(fd);
+          inp[numInps].inputId = g_io_add_watch(channel,
+              G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL,
+              medmCAInputCb, NULL);
+          g_io_channel_unref(channel);
 #if DEBUG_INPUT_ID
-          print("medmCAFdRegistrationCb (Realloc): Add fd=%d inpid=%lx\n",
+          print("medmCAFdRegistrationCb (Realloc): Add fd=%d inpid=%x\n",
                 inp[numInps].fd, inp[numInps].inputId);
 #endif
           numInps++;
@@ -456,14 +488,13 @@ static void medmCAFdRegistrationCb(void *user, int fd, int opened)
           if (inp[i].fd == fd)
             {
 #if DEBUG_INPUT_ID
-              print("medmCAFdRegistrationCb: Remove fd=%d inpid=%lx\n",
+              print("medmCAFdRegistrationCb: Remove fd=%d inpid=%x\n",
                     inp[i].fd, inp[i].inputId);
 #endif
-              XtRemoveInput(inp[i].inputId);
-#if DEBUG_INPUT_ID
-              print("                        XtRemoveInput finished\n");
-#endif
-              inp[i].inputId = (XtInputId)NULL;
+              if(inp[i].inputId) {
+                  g_source_remove(inp[i].inputId);
+              }
+              inp[i].inputId = 0;
               inp[i].fd = (int)0;
               currentNumInps--;
             }
@@ -473,11 +504,11 @@ static void medmCAFdRegistrationCb(void *user, int fd, int opened)
       i = 0;
       while (i < numInps)
         {
-          if (inp[i].inputId == (XtInputId)NULL)
+          if (inp[i].inputId == 0)
             {
               j = i + 1;
               k = 0;
-              while (inp[j].inputId != (XtInputId)NULL)
+              while (j < numInps && inp[j].inputId != 0)
                 {
                   inp[i + k].inputId = inp[j].inputId;
                   inp[i + k].fd = inp[j].fd;
@@ -492,35 +523,17 @@ static void medmCAFdRegistrationCb(void *user, int fd, int opened)
     }
 
 #if DEBUG_FD_REGISTRATION
-  print("\ndmRegisterCA: fd=%d opened=%d ConnectionNumber=%d "
-        "numInps = %d\n\t",
-        fd, opened, ConnectionNumber(display), numInps);
+  print("\ndmRegisterCA: fd=%d opened=%d numInps = %d\n\t",
+        fd, opened, numInps);
   for (i = 0; i < maxInps; i++)
     print("%d ", inp[i].fd);
   print("\n");
 #endif
 }
 
-static void medmProcessCA(XtPointer cd, int *source, XtInputId *id)
+static void medmProcessCA(void)
 {
-  UNREFERENCED(cd);
-  UNREFERENCED(source);
-  UNREFERENCED(id);
-
-#ifdef __MONITOR_CA_PEND_EVENT__
-  {
-    double t;
-    t = medmTime();
-    ca_pend_event(CA_PEND_EVENT_TIME);
-    t = medmTime() - t;
-    if (t > 0.5)
-      {
-        print("medmProcessCA: time used by ca_pend_event = %8.1f\n", t);
-      }
-  }
-#else
   ca_pend_event(CA_PEND_EVENT_TIME);
-#endif
 }
 
 static void medmConnectEventCb(struct connection_handler_args args)
@@ -1422,6 +1435,7 @@ void medmRecordAddGraphicalInfoCb(Record *pr,
 
 /* Control-system dependent PV Info routines */
 
+#if 0
 void popupPvInfo(DisplayInfo *displayInfo)
 {
   DlElement *pE;
@@ -1965,4 +1979,541 @@ static void pvInfoTimeout(XtPointer cd, XtIntervalId *id)
               "  %d expected callbacks have not been received\n",
               (double)pvInfoTime / 1000., nPvInfoCbs);
   pvInfoWriteInfo();
+}
+#endif /* #if 0: pvInfo UI pending GTK4 port */
+
+static int medmCollectPvRecords(DlElement *el, Record **out, int maxOut)
+{
+    int n = 0;
+    void **data;
+    int i;
+
+    if(!el || !el->data || maxOut <= 0) return 0;
+    data = (void **)el->data;
+    switch(el->type) {
+    case DL_Rectangle:
+    case DL_Oval:
+    case DL_Arc:
+    case DL_Text:
+    case DL_Polyline:
+    case DL_Polygon:
+    case DL_Image:
+    case DL_Composite: {
+        Record **recs = (Record **)data[1];
+        if(recs) {
+            for(i = 0; i < MAX_CALC_RECORDS && n < maxOut; i++) {
+                if(recs[i]) out[n++] = recs[i];
+            }
+        }
+        break;
+    }
+    case DL_ChoiceButton:
+    case DL_Menu:
+    case DL_MessageButton:
+    case DL_RelatedDisplay:
+    case DL_ShellCommand:
+    case DL_TextEntry:
+    case DL_Valuator:
+    case DL_WheelSwitch:
+    case DL_Bar:
+    case DL_Byte:
+    case DL_Indicator:
+    case DL_Meter:
+    case DL_TextUpdate: {
+        Record *r = (Record *)data[1];
+        if(r && n < maxOut) out[n++] = r;
+        break;
+    }
+    default:
+        break;
+    }
+    return n;
+}
+
+static gboolean medmPvInfoCloseRequest(GtkWindow *window, gpointer data)
+{
+    UNREFERENCED(data);
+    if(GTK_WIDGET(window) == medmPvInfoWindow) {
+        medmPvInfoWindow = NULL;
+        medmPvInfoBuffer = NULL;
+    }
+    gtk_window_destroy(window);
+    return TRUE;
+}
+
+static void medmPvInfoCloseClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    if(user_data) {
+        medmPvInfoCloseRequest(GTK_WINDOW(user_data), NULL);
+    }
+}
+
+static void medmPvInfoEnsureWindow(DisplayInfo *di)
+{
+    GtkWidget *box, *scroll, *view, *close;
+
+    if(medmPvInfoWindow) return;
+    {
+        GtkWidget *win = medmGtkCreateUtilityWindow("PV Info");
+        medmPvInfoWindow = win;
+        if(di && di->shell && GTK_IS_WINDOW(di->shell)) {
+            gtk_window_set_transient_for(GTK_WINDOW(win),
+                                         GTK_WINDOW(di->shell));
+        }
+        gtk_window_set_default_size(GTK_WINDOW(win), 307, 433);
+
+        box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_set_margin_start(box, 8);
+        gtk_widget_set_margin_end(box, 8);
+        gtk_widget_set_margin_top(box, 8);
+        gtk_widget_set_margin_bottom(box, 8);
+
+        view = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+        medmPvInfoBuffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        scroll = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+            GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        gtk_widget_set_vexpand(scroll, TRUE);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+        gtk_box_append(GTK_BOX(box), scroll);
+
+        close = gtk_button_new_with_label("Close");
+        {
+            GtkWidget *btnBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+            GtkWidget *help = gtk_button_new_with_label("Help");
+            gtk_widget_set_halign(btnBox, GTK_ALIGN_END);
+            gtk_box_append(GTK_BOX(btnBox), help);
+            gtk_box_append(GTK_BOX(btnBox), close);
+            gtk_box_append(GTK_BOX(box), btnBox);
+            g_signal_connect_swapped(help, "clicked",
+                G_CALLBACK(medmOpenHelpBookmark),
+                (gpointer)"#PVInfoDialogBox");
+        }
+        g_signal_connect(close, "clicked",
+                         G_CALLBACK(medmPvInfoCloseClicked), win);
+        g_signal_connect(win, "close-request",
+                         G_CALLBACK(medmPvInfoCloseRequest), NULL);
+        gtk_window_set_child(GTK_WINDOW(win), box);
+    }
+}
+
+static guint pvInfoWriteIdleId = 0;
+
+static gboolean pvInfoWriteInfoIdle(gpointer cd)
+{
+    UNREFERENCED(cd);
+    pvInfoWriteIdleId = 0;
+    pvInfoWriteInfo();
+    return G_SOURCE_REMOVE;
+}
+
+/* Defer GTK window creation/update out of CA callbacks and blocking ca_pend_io
+   contexts; GTK4/X11 GL surface initialization must happen in the normal GTK
+   main-loop event context. */
+static void pvInfoScheduleWrite(void)
+{
+    if(!pvInfoWriteIdleId) {
+        pvInfoWriteIdleId = g_idle_add(pvInfoWriteInfoIdle, NULL);
+    }
+}
+
+static void pvInfoDescGetCb(struct event_handler_args args)
+{
+    PvInfo *info = (PvInfo *)args.usr;
+
+    if(pvInfo && info && info->descChid && args.dbr) {
+        if(args.status == ECA_NORMAL) {
+            g_strlcpy(info->descVal, (const char *)args.dbr,
+                      sizeof(info->descVal));
+        } else {
+            strcpy(info->descVal, NOT_AVAILABLE);
+        }
+        info->descOk = True;
+    }
+    if(nPvInfoCbs > 0) nPvInfoCbs--;
+    if(nPvInfoCbs == 0) pvInfoScheduleWrite();
+}
+
+#if defined(DBR_CLASS_NAME) && DO_RTYP
+static void pvInfoRtypGetCb(struct event_handler_args args)
+{
+    PvInfo *info = (PvInfo *)args.usr;
+
+    if(pvInfo && info && args.dbr) {
+        if(args.status == ECA_NORMAL) {
+            g_strlcpy(info->rtypVal, (const char *)args.dbr,
+                      sizeof(info->rtypVal));
+        } else {
+            strcpy(info->rtypVal, NOT_AVAILABLE);
+        }
+        info->rtypOk = True;
+    }
+    if(nPvInfoCbs > 0) nPvInfoCbs--;
+    if(nPvInfoCbs == 0) pvInfoScheduleWrite();
+}
+#endif
+
+static void pvInfoTimeGetCb(struct event_handler_args args)
+{
+    PvInfo *info = (PvInfo *)args.usr;
+
+    if(pvInfo && info && args.dbr) {
+        info->timeVal = *(struct dbr_time_string *)args.dbr;
+        info->timeOk = True;
+    }
+    if(nPvInfoCbs > 0) nPvInfoCbs--;
+    if(nPvInfoCbs == 0) pvInfoScheduleWrite();
+}
+
+static gboolean pvInfoTimeoutCb(gpointer cd)
+{
+    UNREFERENCED(cd);
+    pvInfoTimerOn = False;
+    pvInfoTimeoutId = 0;
+    medmPostMsg(1,
+        "pvInfoTimeout: PV Info request timed out after %g seconds\n"
+        "  %d expected callbacks have not been received\n",
+        (double)pvInfoTime / 1000., nPvInfoCbs);
+    pvInfoScheduleWrite();
+    return G_SOURCE_REMOVE;
+}
+
+static void pvInfoWriteInfo(void)
+{
+    time_t now;
+    struct tm *tblock;
+    char timeStampStr[TIME_STRING_MAX];
+    GString *text;
+    DlElement *pE;
+    char *elementTypeName;
+    int i, j;
+
+    if(pvInfoTimerOn) {
+        medmRemoveSource(pvInfoTimeoutId);
+        pvInfoTimeoutId = 0;
+        pvInfoTimerOn = False;
+    }
+    if(!pvInfo) return;
+    text = g_string_new(NULL);
+
+    time(&now);
+    tblock = localtime(&now);
+    timeStampStr[0] = '\0';
+    if(tblock) {
+        strftime(timeStampStr, TIME_STRING_MAX, STRFTIME_FORMAT "\n", tblock);
+    }
+    timeStampStr[TIME_STRING_MAX - 1] = '\0';
+
+    pE = pvInfoElement;
+    if(pE && pE->type >= MIN_DL_ELEMENT_TYPE &&
+       pE->type <= MAX_DL_ELEMENT_TYPE) {
+        elementTypeName = elementType(pE->type);
+    } else {
+        elementTypeName = "Unknown";
+    }
+    g_string_append_printf(text,
+        "           PV Information\n\nObject: %s\n%s\n",
+        elementTypeName, timeStampStr);
+
+    for(i = 0; i < nPvInfoPvs; i++) {
+        chid chId;
+        struct dbr_time_string timeVal;
+        Record *pR;
+
+        if(!pvInfo[i].pvOk) continue;
+        chId = pvInfo[i].pvChid;
+        timeVal = pvInfo[i].timeVal;
+        pR = pvInfo[i].record;
+        if(!chId) continue;
+
+        g_string_append_printf(text,
+            "%s\n======================================\n", ca_name(chId));
+        /* Original prints descVal whenever descOk is set, including a
+           legitimately empty DESC; Not available only when the request
+           did not succeed. */
+        if(pvInfo[i].descOk) {
+            g_string_append_printf(text, "DESC: %s\n", pvInfo[i].descVal);
+        } else {
+            g_string_append_printf(text, "DESC: %s\n", NOT_AVAILABLE);
+        }
+        if(pvInfo[i].descChid) {
+            ca_clear_channel(pvInfo[i].descChid);
+            pvInfo[i].descChid = NULL;
+        }
+#if defined(DBR_CLASS_NAME) && DO_RTYP
+        if(pvInfo[i].rtypOk && pvInfo[i].rtypVal[0]) {
+            g_string_append_printf(text, "RTYP: %s\n", pvInfo[i].rtypVal);
+        } else {
+            g_string_append_printf(text, "RTYP: %s\n", NOT_AVAILABLE);
+        }
+#endif
+        g_string_append_printf(text, "TYPE: %s\n",
+            dbf_type_to_text(ca_field_type(chId)));
+        g_string_append_printf(text, "COUNT: %lu\n",
+            (unsigned long)ca_element_count(chId));
+        g_string_append_printf(text, "ACCESS: %s%s\n",
+            ca_read_access(chId) ? "R" : "",
+            ca_write_access(chId) ? "W" : "");
+        g_string_append_printf(text, "HOST: %s\n",
+            ca_host_name(chId) ? ca_host_name(chId) : "");
+        if(ca_element_count(chId) == 1) {
+            g_string_append_printf(text, "VALUE: %s\n", timeVal.value);
+        } else {
+            g_string_append_printf(text, "FIRST VALUE: %s\n", timeVal.value);
+        }
+        {
+            char fracPart[10];
+            char temp[1024];
+            time_t stampNow = (time_t)((unsigned long)timeVal.stamp.secPastEpoch
+                                       + 631152000ul);
+            struct tm *tm = localtime(&stampNow);
+            timeStampStr[0] = '\0';
+            if(tm) {
+                strftime(timeStampStr, TIME_STRING_MAX,
+                         "%a %b %d, %Y %H:%M:%S", tm);
+            }
+            timeStampStr[TIME_STRING_MAX - 1] = '\0';
+            snprintf(fracPart, sizeof(fracPart), "%09d",
+                     (int)timeVal.stamp.nsec);
+            fracPart[3] = '\0';
+            snprintf(temp, sizeof(temp), "%s.%s", timeStampStr, fracPart);
+            strncpy(timeStampStr, temp, TIME_STRING_MAX - 1);
+            timeStampStr[TIME_STRING_MAX - 1] = '\0';
+            g_string_append_printf(text, "STAMP: %s\n", timeStampStr);
+        }
+        if(pR) {
+            switch(pR->severity) {
+            case NO_ALARM:
+                g_string_append(text, "ALARM: NO\n"); break;
+            case MINOR_ALARM:
+                g_string_append(text, "ALARM: MINOR\n"); break;
+            case MAJOR_ALARM:
+                g_string_append(text, "ALARM: MAJOR\n"); break;
+            case INVALID_ALARM:
+                g_string_append(text, "ALARM: INVALID\n"); break;
+            default:
+                g_string_append(text, "ALARM: Unknown\n"); break;
+            }
+        } else {
+            g_string_append(text, "ALARM: Unknown\n");
+        }
+        g_string_append(text, "\n");
+        switch(ca_field_type(chId)) {
+        case DBF_STRING:
+            break;
+        case DBF_ENUM:
+            if(pR) {
+                g_string_append_printf(text, "STATES: %d\n",
+                                       (int)(pR->hopr + 1.1));
+                if(pR->hopr > 0.0) {
+                    int nStates = (int)(pR->hopr + 1.1);
+                    if(nStates > 16) nStates = 16;
+                    for(j = 0; j < nStates; j++) {
+                        g_string_append_printf(text, "STATE %2d: %s\n", j,
+                            pR->stateStrings[j] ? pR->stateStrings[j] : "");
+                    }
+                }
+            }
+            break;
+        case DBF_CHAR:
+        case DBF_INT:
+        case DBF_LONG:
+            if(pR) {
+                g_string_append_printf(text, "HOPR: %g  LOPR: %g\n",
+                                       pR->hopr, pR->lopr);
+            }
+            break;
+        case DBF_FLOAT:
+        case DBF_DOUBLE:
+            if(pR) {
+                if(pR->precision >= 0 && pR->precision <= 17) {
+                    g_string_append_printf(text, "PRECISION: %d\n",
+                                           pR->precision);
+                } else {
+                    g_string_append_printf(text,
+                        "PRECISION: %d [Bad Value]\n", pR->precision);
+                }
+                g_string_append_printf(text, "HOPR: %g  LOPR: %g\n",
+                                       pR->hopr, pR->lopr);
+            }
+            break;
+        default:
+            break;
+        }
+        g_string_append(text, "\n");
+    }
+
+    medmPvInfoEnsureWindow(pvInfoDisplay);
+    if(medmPvInfoBuffer) {
+        gtk_text_buffer_set_text(medmPvInfoBuffer,
+                                 text->str ? text->str : "", -1);
+    }
+    g_string_free(text, TRUE);
+    if(medmPvInfoWindow &&
+       globalDisplayListTraversalMode == DL_EXECUTE) {
+        medmGtkRaiseWindow(medmPvInfoWindow);
+    }
+    free((char *)pvInfo);
+    pvInfo = NULL;
+    pvInfoElement = NULL;
+    pvInfoDisplay = NULL;
+}
+
+void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
+{
+    Record *records[MAX_CALC_RECORDS * 2];
+    int n, i;
+    char descName[MAX_TOKEN_LENGTH];
+
+    if(!di || !el) return;
+    if(pvInfo) {
+        medmPostMsg(1, "popupPvInfo: "
+            "Another PV Info request is already in progress\n"
+            "  It is probably having problems\n"
+            "  Wait for it to finish\n");
+        return;
+    }
+    n = medmCollectPvRecords(el, records,
+                             (int)(sizeof(records) / sizeof(records[0])));
+    if(n <= 0) return;
+
+    pvInfoElement = el;
+    pvInfoDisplay = di;
+    nPvInfoPvs = n;
+    pvInfo = (PvInfo *)calloc((size_t)n, sizeof(PvInfo));
+    if(!pvInfo) {
+        medmPostMsg(1, "popupPvInfo: Memory allocation error\n");
+        pvInfoElement = NULL;
+        pvInfoDisplay = NULL;
+        nPvInfoPvs = 0;
+        return;
+    }
+    descName[0] = '\0';
+    for(i = 0; i < n; i++) {
+        Record *pR = records[i];
+        Channel *pCh;
+        chid chId;
+        char *pDot;
+
+        pvInfo[i].pvChid = NULL;
+        pvInfo[i].pvOk = False;
+        pvInfo[i].timeOk = False;
+        pvInfo[i].descChid = NULL;
+        pvInfo[i].descOk = False;
+        strcpy(pvInfo[i].descVal, NOT_AVAILABLE);
+#if defined(DBR_CLASS_NAME) && DO_RTYP
+        pvInfo[i].rtypOk = False;
+        strcpy(pvInfo[i].rtypVal, NOT_AVAILABLE);
+#endif
+        if(!pR) continue;
+        pvInfo[i].record = pR;
+        pCh = getChannelFromRecord(pR);
+        if(!pCh || !pCh->chid) continue;
+        chId = pvInfo[i].pvChid = pCh->chid;
+        pvInfo[i].pvOk = True;
+        if(ca_state(chId) != cs_conn || !ca_read_access(chId)) continue;
+        g_strlcpy(descName, ca_name(chId), sizeof(descName));
+        pDot = strchr(descName, '.');
+        if(pDot) {
+            g_strlcpy(pDot, ".DESC", sizeof(descName) - (size_t)(pDot - descName));
+        } else {
+            g_strlcat(descName, ".DESC", sizeof(descName));
+        }
+        {
+            int status = ca_search(descName, &pvInfo[i].descChid);
+            if(status == ECA_NORMAL) {
+                pvInfo[i].descOk = True;
+            } else {
+                medmPostMsg(1, "popupPvInfo: DESC: ca_search for %s: %s\n",
+                            descName, ca_message(status));
+            }
+        }
+    }
+
+    {
+        int status = ca_pend_io(CA_PEND_IO_TIME);
+        if(status != ECA_NORMAL) {
+            medmPostMsg(1, "popupPvInfo: Waited %g seconds.  "
+                "Did not find the DESC information (%s).\n",
+                CA_PEND_IO_TIME, descName);
+        }
+    }
+
+    nPvInfoCbs = 0;
+    for(i = 0; i < n; i++) {
+        chid chId;
+        int status;
+
+        if(!pvInfo[i].pvOk) continue;
+        chId = pvInfo[i].pvChid;
+        if(ca_state(chId) != cs_conn || !ca_read_access(chId)) continue;
+        if(pvInfo[i].descChid &&
+           ca_state(pvInfo[i].descChid) == cs_conn &&
+           ca_read_access(pvInfo[i].descChid)) {
+            status = ca_get_callback(DBR_STRING, pvInfo[i].descChid,
+                                     pvInfoDescGetCb, &pvInfo[i]);
+            if(status == ECA_NORMAL) {
+                nPvInfoCbs++;
+            } else {
+                pvInfo[i].descOk = False;
+                medmPostMsg(1, "pvInfoConnectCb: DESC: ca_array_get_callback"
+                    " for %s: %s\n", ca_name(pvInfo[i].descChid),
+                    ca_message(status));
+            }
+        } else {
+            pvInfo[i].descOk = False;
+        }
+        status = ca_get_callback(DBR_TIME_STRING, chId,
+                                 pvInfoTimeGetCb, &pvInfo[i]);
+        if(status == ECA_NORMAL) {
+            nPvInfoCbs++;
+        } else {
+            medmPostMsg(1, "popupPvInfo: STAMP: ca_get_callback for %s: %s\n",
+                        ca_name(chId), ca_message(status));
+        }
+#if defined(DBR_CLASS_NAME) && DO_RTYP
+        status = ca_get_callback(DBR_CLASS_NAME, chId,
+                                 pvInfoRtypGetCb, &pvInfo[i]);
+        if(status == ECA_NORMAL) {
+            nPvInfoCbs++;
+        } else {
+            medmPostMsg(1, "popupPvInfo: RTYP: ca_get_callback for %s: %s\n",
+                        ca_name(chId), ca_message(status));
+        }
+#endif
+    }
+
+    if(nPvInfoCbs) {
+        double connTimeout;
+        int status;
+        ca_poll();
+        status = envGetDoubleConfigParam(&EPICS_CA_CONN_TMO, &connTimeout);
+        if(status == 0) {
+            pvInfoTime = (unsigned long)(2000. * connTimeout + .5);
+        } else {
+            pvInfoTime = PVINFO_TIMEOUT;
+        }
+        pvInfoTimeoutId = g_timeout_add((guint)pvInfoTime,
+                                        pvInfoTimeoutCb, NULL);
+        pvInfoTimerOn = True;
+    } else {
+        pvInfoScheduleWrite();
+    }
+}
+
+void popupPvInfo(DisplayInfo *displayInfo)
+{
+    DlElement *el = medmGtkGetSelectedElement(displayInfo);
+    medmShowPvInfoDialog(displayInfo, el);
+}
+
+void medmPvInfoHideWindow(void)
+{
+    if(medmPvInfoWindow && GTK_IS_WINDOW(medmPvInfoWindow)) {
+        gtk_widget_set_visible(medmPvInfoWindow, FALSE);
+    }
 }

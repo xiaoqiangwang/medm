@@ -1,3 +1,4 @@
+/* ==== merged from medmLimitsGtk.c ==== */
 /*************************************************************************\
 * Copyright (c) 2002 The University of Chicago, as Operator of Argonne
 * National Laboratory.
@@ -6,2028 +7,1567 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/* Dialog box routines */
-
-#define PV_INFO_CLOSE_BTN 0
-#define PV_INFO_HELP_BTN  1
-
-/* These must start with 3, 0-2 are for option menu buttons */
-#define PV_LIMITS_NAME_BTN         3
-#define PV_LIMITS_LOPR_SRC_BTN     4
-#define PV_LIMITS_LOPR_BTN         5
-#define PV_LIMITS_HOPR_SRC_BTN     6
-#define PV_LIMITS_HOPR_BTN         7
-#define PV_LIMITS_PREC_SRC_BTN     8
-#define PV_LIMITS_PREC_BTN         9
-#define PV_LIMITS_CLOSE_BTN        10
-#define PV_LIMITS_HELP_BTN         11
-
-#define PV_LIMITS_EDIT_NAME "EDIT Mode Limits"
-
-#define PV_LIMITS_INDENT 25
-
-#define DISPLAY_LIST_RAISE_BTN     0
-#define DISPLAY_LIST_CLOSE1_BTN    1
-#define DISPLAY_LIST_CLOSE_BTN     2
-#define DISPLAY_LIST_REFRESH_BTN   3
-#define DISPLAY_LIST_HELP_BTN      4
-
-/* These must start with 4, 0-3 are for orientation menu buttons */
-#define PRINT_SETUP_OK_BTN         4
-#define PRINT_SETUP_CANCEL_BTN     5
-#define PRINT_SETUP_PRINT_BTN      6
-#define PRINT_SETUP_HELP_BTN       7
-#define PRINT_SETUP_CMD_FIELD      8
-#define PRINT_SETUP_ORIENT_BTN     9
-#define PRINT_SETUP_SIZE_BTN       10
-#define PRINT_SETUP_TITLE_BTN      11
-#define PRINT_SETUP_TITLE_FIELD    12
-#define PRINT_SETUP_WIDTH_FIELD    13
-#define PRINT_SETUP_HEIGHT_FIELD   14
-#define PRINT_SETUP_FILENAME_FIELD 15
-#define PRINT_SETUP_TOFILE_BTN     16
-#define PRINT_SETUP_DATE_BTN       17
-#define PRINT_SETUP_TIME_BTN       18
-
-#ifdef WIN32
-/* For getpid() */
-#include <process.h>
-#endif
-#include <string.h>
-#include <stdint.h>
-#include <time.h>
-#include <ctype.h>
-#include <X11/IntrinsicP.h>
-#include <Xm/MwmUtil.h>
-#include <Xm/List.h>
-#include <cvtFast.h>
-#include <postfix.h>
-#include "medm.h"
-
-/* Function prototypes */
-
-static void createPrintSetupDlg(void);
-static void printSetupDialogCallback(Widget, XtPointer, XtPointer cbs);
-static void pvInfoDialogCallback(Widget, XtPointer, XtPointer cbs);
-static void pvLimitsDialogCallback(Widget, XtPointer, XtPointer cbs);
-static void pvLimitsLosingFocusCallback(Widget w, XtPointer, XtPointer);
-static void createPvLimitsDlg(void);
-static void displayListDlgCb(Widget w, XtPointer clientData,
-  XtPointer callData);
-static void resetPvLimitsDlg(DlLimits *limits, char *pvName, Boolean doName);
-static void updatePrintSetupFromDialog();
-static void updatePrintSetupDlg();
-
-/* Global variables */
-static Widget displayListBox1 = NULL;
-#if DEBUG_DISPLAY_LIST
-static Widget displayListBox2 = NULL;
-#endif
-static Widget pvLimitsName, pvLimitsLopr, pvLimitsHopr, pvLimitsPrec;
-static Widget pvLimitsLoprSrc, pvLimitsHoprSrc, pvLimitsPrecSrc;
-static Widget printSetupCommandTF, printSetupFileTF, printSetupTitleTF;
-static Widget printSetupWidthTF, printSetupHeightTF, printSetupPrintToFileTB;
-static Widget printSetupPrintToFileTB;
-static Widget printSetupPrintDateTB, printSetupPrintTimeTB;
-static Widget printSetupOrientationMenu, printSetupSizeMenu, printSetupTitleMenu;
-static int printSetupModified;
-
-/*** PV Info routines ***/
-
-void createPvInfoDlg(void)
-{
-    Widget pane;
-    Widget actionArea;
-    Widget closeButton, helpButton;
-    Arg args[10];
-    int n;
-
-    if(pvInfoS != NULL) {
-	return;
-    }
-
-    if(mainShell == NULL) return;
-
-    pvInfoS = XtVaCreatePopupShell("pvInfoS",
-      topLevelShellWidgetClass, mainShell,
-      XmNtitle, "PV Info",
-      XmNdeleteResponse, XmDO_NOTHING,
-      NULL);
-    XmAddWMProtocolCallback(pvInfoS,WM_DELETE_WINDOW,
-      wmCloseCallback,(XtPointer)OTHER_SHELL);
-
-    pane = XtVaCreateWidget("panel",
-      xmPanedWindowWidgetClass, pvInfoS,
-      XmNsashWidth, 1,
-      XmNsashHeight, 1,
-      NULL);
-    n = 0;
-    XtSetArg(args[n], XmNrows, 28); n++;
-    XtSetArg(args[n], XmNcolumns, 38); n++;
-    XtSetArg(args[n], XmNeditMode, XmMULTI_LINE_EDIT); n++;
-    XtSetArg(args[n], XmNeditable, False); n++;
-    XtSetArg(args[n], XmNfontList, fontListTable[4]); n++;
-    pvInfoMessageBox = XmCreateScrolledText(pane,"text",args,n);
-    XtManageChild(pvInfoMessageBox);
-
-    actionArea = XtVaCreateWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 5,
-      XmNskipAdjust, True,
-      NULL);
-
-    closeButton = XtVaCreateManagedWidget("Close",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     1,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    2,
-#if 0
-      XmNshowAsDefault,    True,
-      XmNdefaultButtonShadowThickness, 1,
-#endif
-      NULL);
-    XtAddCallback(closeButton,XmNactivateCallback,pvInfoDialogCallback,
-      (XtPointer)PV_INFO_CLOSE_BTN);
-
-#if 0
-    printButton = XtVaCreateManagedWidget("Print",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     3,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    4,
-      NULL);
-    XtAddCallback(printButton,XmNactivateCallback,pvInfoDialogCallback,
-      (XtPointer)PV_INFO_PRINT_BTN);
-#endif
-
-    helpButton = XtVaCreateManagedWidget("Help",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     3,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    4,
-      NULL);
-    XtAddCallback(helpButton,XmNactivateCallback,pvInfoDialogCallback,
-      (XtPointer)PV_INFO_HELP_BTN);
-    XtManageChild(actionArea);
-    XtManageChild(pane);
-}
-
-static void pvInfoDialogCallback(Widget w, XtPointer cd , XtPointer cbs)
-{
-    int i = (intptr_t)cd;
-    switch(i) {
-    case  PV_INFO_CLOSE_BTN:
-	XtPopdown(pvInfoS);
-	break;
-    case  PV_INFO_HELP_BTN:
-	callBrowser(medmHelpPath,"#PVInfoDialogBox");
-	break;
-    }
-}
-
-/* Prompts the user with a crosshair cursor for an object in the
- *   display and returns an array of Records associated
- *   with the object and the number of them in count
- * The returned array must be freed by the calling routine
+/*
+ * GTK4 PV Limits dialog, modeled after the legacy Motif PV Limits dialog.
  */
-Record **getPvInfoFromDisplay(DisplayInfo *displayInfo, int *count,
-  DlElement **ppE)
+
+#include "medm.h"
+#include "cvtFast.h"
+
+typedef struct _PvLimitsDialog PvLimitsDialog;
+
+typedef struct {
+    PvLimitsDialog *dialog;
+    int which; /* 0 = LOPR, 1 = HOPR, 2 = PREC */
+    GtkWidget *srcDrop;
+    GtkWidget *valueEntry;
+    Boolean updating;
+} PvLimitRow;
+
+struct _PvLimitsDialog {
+    DisplayInfo *di;
+    DlElement *el;
+    DlLimits *limits;
+    GtkWidget *win;
+    PvLimitRow rows[3];
+    DlLimits undoOldLimits;
+    DlLimits **undoElemTargets;
+    DlLimits *undoElemOld;
+    int undoElemCount;
+    Boolean undoPending;
+};
+
+static GtkWidget *pvLimitsWindow = NULL;
+
+static const char *limitSourceLabels[] = {
+    "Channel",
+    "Default",
+    "User Specified",
+    NULL
+};
+
+DlLimits *medmGetElementLimits(DlElement *el)
 {
-#if((2*MAX_TRACES)+2) > MAX_PENS
-#define MAX_COUNT 2*MAX_TRACES+2
-#else
-#define MAX_COUNT MAX_PENS
-#endif
-    Widget widget;
-    XEvent event;
-    Record *records[MAX_COUNT];
-    Record **retRecords;
-    UpdateTask *pT;
-    Position x, y;
-    DlElement *pE;
+    if(!el) return NULL;
+    switch(el->type) {
+    case DL_TextUpdate: return &el->structure.textUpdate->limits;
+    case DL_Indicator:  return &el->structure.indicator->limits;
+    case DL_Meter:      return &el->structure.meter->limits;
+    case DL_Bar:        return &el->structure.bar->limits;
+    case DL_Valuator:   return &el->structure.valuator->limits;
+    case DL_TextEntry:  return &el->structure.textEntry->limits;
+    case DL_WheelSwitch:return &el->structure.wheelSwitch->limits;
+    default:            return NULL;
+    }
+}
+
+static char *medmGetElementPrefix(DlElement *el)
+{
+    if(!el) return NULL;
+    switch(el->type) {
+    case DL_TextUpdate: return el->structure.textUpdate->monitor.rdbk;
+    case DL_Indicator:  return el->structure.indicator->monitor.rdbk;
+    case DL_Meter:      return el->structure.meter->monitor.rdbk;
+    case DL_Bar:        return el->structure.bar->monitor.rdbk;
+    case DL_Valuator:   return el->structure.valuator->control.ctrl;
+    case DL_TextEntry:  return el->structure.textEntry->control.ctrl;
+    case DL_WheelSwitch:return el->structure.wheelSwitch->control.ctrl;
+    default:            return NULL;
+    }
+}
+
+static int limitSourceForRow(DlLimits *limits, int which)
+{
+    int src;
+
+    if(!limits) return PV_LIMITS_CHANNEL;
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        src = (which == 0) ? limits->loprSrc0 :
+              (which == 1) ? limits->hoprSrc0 : limits->precSrc0;
+    } else {
+        src = (which == 0) ? limits->loprSrc :
+              (which == 1) ? limits->hoprSrc : limits->precSrc;
+    }
+    if(src == PV_LIMITS_DEFAULT) return PV_LIMITS_DEFAULT;
+    if(src == PV_LIMITS_CHANNEL) return PV_LIMITS_CHANNEL;
+    if(src == PV_LIMITS_USER) return PV_LIMITS_USER;
+    return PV_LIMITS_UNUSED;
+}
+
+static double limitDefaultValue(DlLimits *limits, int which)
+{
+    if(which == 0) return limits->loprDefault;
+    if(which == 1) return limits->hoprDefault;
+    return (double)limits->precDefault;
+}
+
+static double limitUserValue(DlLimits *limits, int which)
+{
+    if(which == 0) return limits->loprUser;
+    if(which == 1) return limits->hoprUser;
+    return (double)limits->precUser;
+}
+
+static double limitChannelValue(DlLimits *limits, int which)
+{
+    if(which == 0) return limits->loprChannel;
+    if(which == 1) return limits->hoprChannel;
+    return (double)limits->precChannel;
+}
+
+/* Format values like original dialogs.c: PREC uses cvtLongToString,
+   LOPR/HOPR use cvtDoubleToString with the resolved limits->prec. */
+static void limitFormatNumber(DlLimits *limits, int which, double v,
+                              char *buf)
+{
+    if(which == 2) {
+        cvtLongToString((long)v, buf);
+    } else {
+        unsigned short prec = 0;
+        if(limits) {
+            long p = limits->prec;
+            if(p < 0) p = 0;
+            if(p > 17) p = 17;
+            prec = (unsigned short)p;
+        }
+        cvtDoubleToString(v, buf, prec);
+    }
+}
+
+/* Match original PV Limits dialog enable/edit rules:
+   - Edit mode: Channel value is read-only; Default value is editable;
+     User Specified is not selectable (beeps and reverts to Channel).
+   - Execute mode: Channel and Default values are read-only; only User
+     Specified is editable; all three sources are selectable.
+   - UNUSED: source menu and value field disabled, showing channel value. */
+static void limitUpdateRowDisplay(PvLimitRow *row)
+{
+    PvLimitsDialog *dlg;
+    DlLimits *limits;
+    Boolean editMode;
+    int src;
+    char buf[128];
+
+    if(!row || !(dlg = row->dialog) || !(limits = dlg->limits)) return;
+    row->updating = True;
+    editMode = (globalDisplayListTraversalMode == DL_EDIT) ? True : False;
+    src = limitSourceForRow(limits, row->which);
+    if(src == PV_LIMITS_UNUSED) {
+        gtk_widget_set_sensitive(row->srcDrop, FALSE);
+        gtk_widget_set_sensitive(row->valueEntry, FALSE);
+        gtk_editable_set_editable(GTK_EDITABLE(row->valueEntry), FALSE);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(row->srcDrop), 0);
+        limitFormatNumber(limits, row->which,
+                          limitChannelValue(limits, row->which), buf);
+    } else {
+        int dropIndex = 0;
+        Boolean editable = False;
+        double value;
+
+        if(editMode) {
+            /* Legacy edit dialog displays User Specified as Default and
+               only Default is editable. */
+            if(src == PV_LIMITS_USER) src = PV_LIMITS_DEFAULT;
+            if(src == PV_LIMITS_DEFAULT) {
+                dropIndex = 1;
+                editable = True;
+                value = limitDefaultValue(limits, row->which);
+            } else {
+                dropIndex = 0;
+                editable = False;
+                value = limitChannelValue(limits, row->which);
+            }
+        } else {
+            if(src == PV_LIMITS_DEFAULT) {
+                dropIndex = 1;
+                editable = False;
+                value = limitDefaultValue(limits, row->which);
+            } else if(src == PV_LIMITS_USER) {
+                dropIndex = 2;
+                editable = True;
+                value = limitUserValue(limits, row->which);
+            } else {
+                dropIndex = 0;
+                editable = False;
+                value = limitChannelValue(limits, row->which);
+            }
+        }
+        gtk_widget_set_sensitive(row->srcDrop, TRUE);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(row->srcDrop),
+                                   (guint)dropIndex);
+        /* The original text field remains sensitive for all active rows;
+           XmNeditable controls whether its contents can be changed. */
+        gtk_widget_set_sensitive(row->valueEntry, TRUE);
+        gtk_editable_set_editable(GTK_EDITABLE(row->valueEntry), editable);
+        limitFormatNumber(limits, row->which, value, buf);
+    }
+    gtk_editable_set_text(GTK_EDITABLE(row->valueEntry), buf);
+    row->updating = False;
+}
+
+static void limitUpdateAllRows(PvLimitsDialog *dlg)
+{
     int i;
 
-    pE = NULL;
-  /* Choose the object with the process variable */
-    widget = XmTrackingEvent(displayInfo->drawingArea,
-      pvCursor, True, &event);
-    XFlush(display);    /* For debugger */
-    if(!widget) {
-	medmPostMsg(1,"getPvInfoFromDisplay: Choosing object failed\n");
-	dmSetAndPopupWarningDialog(displayInfo,
-	  "getPvInfoFromDisplay: "
-	  "Did not find object","OK",NULL,NULL);
-	return NULL;
+    if(!dlg) return;
+    for(i = 0; i < 3; i++) {
+        limitUpdateRowDisplay(&dlg->rows[i]);
     }
-
-  /* Find the element corresponding to the button press */
-    x = event.xbutton.x;
-    y = event.xbutton.y;
-    *ppE = pE = findSmallestTouchedExecuteElement(widget, displayInfo,
-      &x, &y, True);
-#if DEBUG_PVINFO
-    print("getPvInfoFromDisplay: Element: %s\n",elementType(pE->type));
-    print("  x: %4d  event.xbutton.x: %4d\n",x,event.xbutton.x);
-    print("  y: %4d  event.xbutton.y: %4d\n",y,event.xbutton.y);
-#endif
-#if DEBUG_PVLIMITS
-    print("\ngetPvInfoFromDisplay: pE = %x\n",pE);
-#endif
-    if(!pE) {
-	medmPostMsg(1,"getPvInfoFromDisplay: Not on an object with a PV\n");
-	dmSetAndPopupWarningDialog(displayInfo,
-	  "getPvInfoFromDisplay: "
-	  "Not on an object with a PV", "OK", NULL, NULL);
-	return NULL;
-    }
-
-  /* Get the update task */
-    pT = getUpdateTaskFromElement(pE);
-    if(!pT || !pT->getRecord) {
-	medmPostMsg(1,"getPvInfoFromDisplay: "
-	  "No process variable associated with object\n");
-	return NULL;
-    }
-#if 0
-  /* KE: Shouldn't happen now */
-  /* Refine the return element.  The former one may have been composite */
-    medmElement = (MedmElement *)(pT->clientData);
-    if(medmElement) *ppE = medmElement->dlElement;
-#endif
-
-  /* Run the element's updateTask's getRecord procedure */
-    pT->getRecord(pT->clientData, records, count);
-    (*count)%=100;
-    if(*count > MAX_COUNT) {
-	medmPostMsg(1,"getPvInfoFromDisplay: Maximum count exceeded\n"
-	  "  Programming Error: Please notify person in charge of MEDM\n");
-	return NULL;
-    }
-
-  /* Allocate the return array */
-    if(count) {
-	retRecords = (Record **)calloc(*count,sizeof(Record *));
-	for(i=0; i < *count; i++) {
-	    retRecords[i] = records[i];
-	}
-    } else {
-	retRecords = NULL;
-    }
-    return retRecords;
-#undef MAX_COUNT
 }
 
-/*** PV Limits routines ***/
+static void limitUndoFreeState(PvLimitsDialog *dlg)
+{
+    if(!dlg) return;
+    free(dlg->undoElemTargets);
+    free(dlg->undoElemOld);
+    dlg->undoElemTargets = NULL;
+    dlg->undoElemOld = NULL;
+    dlg->undoElemCount = 0;
+    dlg->undoPending = False;
+}
 
-/* Creates the dialog if needed, fills in the values, and pops it up */
+static void limitUndoBegin(PvLimitsDialog *dlg)
+{
+    int i, count = 0, k = 0;
+
+    if(!dlg || !dlg->di || !dlg->limits) return;
+    limitUndoFreeState(dlg);
+    dlg->undoOldLimits = *(dlg->limits);
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        count = (int)medmGtkGetSelectionCount(dlg->di);
+        if(count > 0) {
+            dlg->undoElemTargets = (DlLimits **)calloc((size_t)count,
+                                                       sizeof(DlLimits *));
+            dlg->undoElemOld = (DlLimits *)calloc((size_t)count,
+                                                  sizeof(DlLimits));
+            if(dlg->undoElemTargets && dlg->undoElemOld) {
+                for(i = 0; i < count; i++) {
+                    DlElement *el = medmGtkGetSelectionElement(dlg->di,
+                                                               (guint)i);
+                    DlLimits *l = medmGetElementLimits(el);
+                    if(l) {
+                        dlg->undoElemTargets[k] = l;
+                        dlg->undoElemOld[k] = *l;
+                        k++;
+                    }
+                }
+            } else {
+                free(dlg->undoElemTargets);
+                free(dlg->undoElemOld);
+                dlg->undoElemTargets = NULL;
+                dlg->undoElemOld = NULL;
+            }
+            dlg->undoElemCount = k;
+        }
+    }
+    dlg->undoPending = True;
+}
+
+static void limitUndoCommit(PvLimitsDialog *dlg)
+{
+    MedmUndoPatchBuilder *b;
+    int i;
+
+    if(!dlg || !dlg->undoPending) return;
+    b = dlg->di ? medmUndoPatchBuilderNew(dlg->di, medmUndoRefreshDisplay,
+                                          NULL) : NULL;
+    if(b) {
+        if(dlg->limits &&
+           memcmp(&dlg->undoOldLimits, dlg->limits,
+                  sizeof(DlLimits)) != 0) {
+            medmUndoPatchBuilderAdd(b, dlg->limits, &dlg->undoOldLimits,
+                                    dlg->limits, sizeof(DlLimits));
+        }
+        for(i = 0; i < dlg->undoElemCount; i++) {
+            DlLimits *l = dlg->undoElemTargets[i];
+            if(l && memcmp(&dlg->undoElemOld[i], l,
+                           sizeof(DlLimits)) != 0) {
+                medmUndoPatchBuilderAdd(b, l, &dlg->undoElemOld[i], l,
+                                        sizeof(DlLimits));
+            }
+        }
+        medmUndoPatchBuilderCommit(b);
+    }
+    limitUndoFreeState(dlg);
+}
+
+static void limitApplyDialogChange(PvLimitsDialog *dlg)
+{
+    if(!dlg || !dlg->di || !dlg->limits) return;
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        /* Original Edit-mode PV Limits edits globalResourceBundle.limits,
+           then applies the bundle properties to every selected element. */
+        int i, count = medmGtkGetSelectionCount(dlg->di);
+        Boolean applied = False;
+        updatePvLimits(&globalResourceBundle.limits);
+        for(i = 0; i < count; i++) {
+            DlElement *el = medmGtkGetSelectionElement(dlg->di, (guint)i);
+            DlLimits *l;
+            if(!el) continue;
+            if(el->run && el->run->getValues) {
+                el->run->getValues(&globalResourceBundle, el);
+                applied = True;
+            }
+            l = medmGetElementLimits(el);
+            if(l) updatePvLimits(l);
+        }
+        if(applied) medmMarkDisplayBeingEdited(dlg->di);
+        medmRequestRedraw(dlg->di);
+        medmResourcePaletteRefresh();
+        return;
+    }
+    if(!dlg->el) return;
+    updatePvLimits(dlg->limits);
+    medmMarkDisplayBeingEdited(dlg->di);
+    if(dlg->el->run && dlg->el->run->execute) {
+        dlg->el->run->execute(dlg->di, dlg->el);
+    }
+    medmRequestRedraw(dlg->di);
+    medmResourcePaletteRefresh();
+}
+
+static void limitEntryApply(PvLimitRow *row)
+{
+    PvLimitsDialog *dlg;
+    DlLimits *limits;
+    const char *text;
+    char *endptr = NULL;
+    Boolean editMode;
+    int src;
+
+    if(!row || row->updating || !(dlg = row->dialog) ||
+       !(limits = dlg->limits)) return;
+    if(!gtk_editable_get_editable(GTK_EDITABLE(row->valueEntry))) return;
+    editMode = (globalDisplayListTraversalMode == DL_EDIT) ? True : False;
+    src = limitSourceForRow(limits, row->which);
+    if(src == PV_LIMITS_UNUSED) return;
+    if(editMode) {
+        if(src == PV_LIMITS_USER) src = PV_LIMITS_DEFAULT;
+        if(src != PV_LIMITS_DEFAULT) return;
+    } else {
+        if(src != PV_LIMITS_USER) return;
+    }
+    text = gtk_editable_get_text(GTK_EDITABLE(row->valueEntry));
+    if(!text || !text[0]) {
+        limitUpdateRowDisplay(row);
+        return;
+    }
+    if(row->which == 2) {
+        long val = g_ascii_strtoll(text, &endptr, 10);
+        if(!endptr || endptr == text || *endptr) {
+            limitUpdateRowDisplay(row);
+            return;
+        }
+        if(val < 0) val = 0;
+        if(val > 17) val = 17;
+        if(editMode) {
+            if(limits->precDefault == (short)val) {
+                limitUpdateRowDisplay(row);
+                return;
+            }
+            limitUndoBegin(dlg);
+            limits->precDefault = (short)val;
+            limits->precSrc0 = PV_LIMITS_DEFAULT;
+            limits->precSrc = PV_LIMITS_DEFAULT;
+        } else {
+            if(limits->precUser == (short)val) {
+                limitUpdateRowDisplay(row);
+                return;
+            }
+            limitUndoBegin(dlg);
+            limits->precUser = (short)val;
+        }
+        limitApplyDialogChange(dlg);
+        limitUndoCommit(dlg);
+    } else {
+        double val = g_ascii_strtod(text, &endptr);
+        if(!endptr || endptr == text || *endptr) {
+            limitUpdateRowDisplay(row);
+            return;
+        }
+        if(row->which == 0) {
+            if(editMode) {
+                if(limits->loprDefault == val) {
+                    limitUpdateRowDisplay(row);
+                    return;
+                }
+                limitUndoBegin(dlg);
+                limits->loprDefault = val;
+                limits->loprSrc0 = PV_LIMITS_DEFAULT;
+                limits->loprSrc = PV_LIMITS_DEFAULT;
+            } else {
+                if(limits->loprUser == val) {
+                    limitUpdateRowDisplay(row);
+                    return;
+                }
+                limitUndoBegin(dlg);
+                limits->loprUser = val;
+            }
+        } else {
+            if(editMode) {
+                if(limits->hoprDefault == val) {
+                    limitUpdateRowDisplay(row);
+                    return;
+                }
+                limitUndoBegin(dlg);
+                limits->hoprDefault = val;
+                limits->hoprSrc0 = PV_LIMITS_DEFAULT;
+                limits->hoprSrc = PV_LIMITS_DEFAULT;
+            } else {
+                if(limits->hoprUser == val) {
+                    limitUpdateRowDisplay(row);
+                    return;
+                }
+                limitUndoBegin(dlg);
+                limits->hoprUser = val;
+            }
+        }
+        limitApplyDialogChange(dlg);
+        limitUndoCommit(dlg);
+    }
+    limitUpdateAllRows(dlg);
+}
+
+static void limitEntryActivate(GtkEntry *entry, gpointer user_data)
+{
+    PvLimitRow *row = (PvLimitRow *)user_data;
+    UNREFERENCED(entry);
+    limitEntryApply(row);
+}
+
+static void limitEntryFocusLeave(GtkEventControllerFocus *controller,
+                                 gpointer user_data)
+{
+    PvLimitRow *row = (PvLimitRow *)user_data;
+    UNREFERENCED(controller);
+    /* Original pvLimitsLosingFocusCallback discards uncommitted text and
+       restores the displayed value from current limits. */
+    limitUpdateRowDisplay(row);
+}
+
+static void limitSourceChanged(GObject *object, GParamSpec *pspec,
+                               gpointer user_data)
+{
+    PvLimitRow *row = (PvLimitRow *)user_data;
+    PvLimitsDialog *dlg;
+    DlLimits *limits;
+    Boolean editMode;
+    guint sel;
+    int src;
+    int currentSrc;
+
+    UNREFERENCED(pspec);
+    if(!row || row->updating || !(dlg = row->dialog) ||
+       !(limits = dlg->limits)) return;
+    sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(object));
+    if(sel == GTK_INVALID_LIST_POSITION || sel > 2) return;
+    editMode = (globalDisplayListTraversalMode == DL_EDIT) ? True : False;
+    if(sel == 2 && editMode) {
+        /* Legacy edit dialog does not allow User Specified; beep and
+           revert the source to Channel. */
+        gdk_display_beep(gtk_widget_get_display(GTK_WIDGET(object)));
+        row->updating = True;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(object), 0);
+        row->updating = False;
+        src = PV_LIMITS_CHANNEL;
+    } else {
+        src = (sel == 0) ? PV_LIMITS_CHANNEL :
+              (sel == 1) ? PV_LIMITS_DEFAULT : PV_LIMITS_USER;
+    }
+    currentSrc = limitSourceForRow(limits, row->which);
+    if(currentSrc == src) {
+        limitUpdateRowDisplay(row);
+        return;
+    }
+    limitUndoBegin(dlg);
+    if(editMode) {
+        if(row->which == 0) {
+            limits->loprSrc0 = limits->loprSrc = src;
+        } else if(row->which == 1) {
+            limits->hoprSrc0 = limits->hoprSrc = src;
+        } else {
+            limits->precSrc0 = limits->precSrc = src;
+        }
+    } else {
+        /* Execute mode changes the runtime source only; the saved ADL
+           source (src0) is left unchanged for return to Edit mode. */
+        if(row->which == 0) {
+            limits->loprSrc = src;
+        } else if(row->which == 1) {
+            limits->hoprSrc = src;
+        } else {
+            limits->precSrc = src;
+        }
+    }
+    limitApplyDialogChange(dlg);
+    limitUndoCommit(dlg);
+    limitUpdateAllRows(dlg);
+}
+
+static gboolean medmPvLimitsCloseRequest(GtkWindow *window, gpointer data)
+{
+    UNREFERENCED(data);
+    gtk_window_destroy(window);
+    return TRUE;
+}
+
+void medmShowPvLimitsDialog(DisplayInfo *di, DlElement *el)
+{
+    PvLimitsDialog *dlg;
+    DlLimits *limits;
+    GtkWidget *win, *box, *header, *section, *label, *close;
+    char headerText[512];
+    static const char *sectionTitles[3] = {
+        "Low Limit (LOPR)", "High Limit (HOPR)", "Precision (PREC)"
+    };
+    int i;
+
+    if(!di) return;
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        /* Original Edit-mode dialog always targets globalResourceBundle. */
+        limits = &globalResourceBundle.limits;
+        el = NULL;
+    } else {
+        if(!el) return;
+        limits = medmGetElementLimits(el);
+        if(!limits) return;
+    }
+    if(pvLimitsWindow && GTK_IS_WINDOW(pvLimitsWindow)) {
+        gtk_window_destroy(GTK_WINDOW(pvLimitsWindow));
+        pvLimitsWindow = NULL;
+    }
+    dlg = (PvLimitsDialog *)calloc(1, sizeof(PvLimitsDialog));
+    if(!dlg) return;
+    dlg->di = di;
+    dlg->el = el;
+    dlg->limits = limits;
+
+    win = medmGtkCreateUtilityWindow("PV Limits");
+    gtk_window_set_default_size(GTK_WINDOW(win), 247, 360);
+    pvLimitsWindow = win;
+    g_object_add_weak_pointer(G_OBJECT(win), (gpointer *)&pvLimitsWindow);
+    dlg->win = win;
+    g_object_set_data_full(G_OBJECT(win), "medm-pv-limits", dlg, free);
+    gtk_window_set_transient_for(GTK_WINDOW(win),
+        (di->shell && GTK_IS_WINDOW(di->shell)) ?
+            GTK_WINDOW(di->shell) : NULL);
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 6);
+    gtk_widget_set_margin_bottom(box, 6);
+
+    if(globalDisplayListTraversalMode == DL_EDIT) {
+        snprintf(headerText, sizeof(headerText), "EDIT Mode Limits");
+    } else {
+        snprintf(headerText, sizeof(headerText), "%s   —   %s",
+                 elementType(el ? el->type : DL_Display),
+                 (el && medmGetElementPrefix(el)) ?
+                    medmGetElementPrefix(el) : "Unknown");
+    }
+    header = gtk_label_new(headerText);
+    gtk_label_set_xalign(GTK_LABEL(header), 0.5);
+    gtk_widget_set_halign(header, GTK_ALIGN_FILL);
+    gtk_box_append(GTK_BOX(box), header);
+
+    for(i = 0; i < 3; i++) {
+        PvLimitRow *row = &dlg->rows[i];
+        GtkEventController *focus;
+        GtkWidget *grid;
+
+        row->dialog = dlg;
+        row->which = i;
+        section = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        label = gtk_label_new(sectionTitles[i]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+        gtk_box_append(GTK_BOX(section), label);
+
+        grid = gtk_grid_new();
+        gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
+        gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
+        gtk_widget_set_hexpand(grid, TRUE);
+
+        label = gtk_label_new("Source:");
+        gtk_widget_set_halign(label, GTK_ALIGN_END);
+        gtk_grid_attach(GTK_GRID(grid), label, 0, 0, 1, 1);
+        row->srcDrop = gtk_drop_down_new_from_strings(limitSourceLabels);
+        gtk_widget_set_hexpand(row->srcDrop, TRUE);
+        gtk_grid_attach(GTK_GRID(grid), row->srcDrop, 1, 0, 1, 1);
+
+        label = gtk_label_new("Value:");
+        gtk_widget_set_halign(label, GTK_ALIGN_END);
+        gtk_grid_attach(GTK_GRID(grid), label, 0, 1, 1, 1);
+        row->valueEntry = gtk_entry_new();
+        gtk_widget_set_hexpand(row->valueEntry, TRUE);
+        gtk_editable_set_width_chars(GTK_EDITABLE(row->valueEntry), 12);
+        gtk_grid_attach(GTK_GRID(grid), row->valueEntry, 1, 1, 1, 1);
+        gtk_box_append(GTK_BOX(section), grid);
+        gtk_box_append(GTK_BOX(box), section);
+
+        limitUpdateRowDisplay(row);
+        g_signal_connect(row->valueEntry, "activate",
+                         G_CALLBACK(limitEntryActivate), row);
+        focus = gtk_event_controller_focus_new();
+        g_signal_connect(focus, "leave",
+                         G_CALLBACK(limitEntryFocusLeave), row);
+        gtk_widget_add_controller(row->valueEntry, focus);
+        g_signal_connect(row->srcDrop, "notify::selected",
+                         G_CALLBACK(limitSourceChanged), row);
+    }
+
+    {
+        GtkWidget *btnBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 60);
+        GtkWidget *help = gtk_button_new_with_label("Help");
+        close = gtk_button_new_with_label("Close");
+        g_signal_connect_swapped(close, "clicked",
+                                 G_CALLBACK(gtk_window_destroy), win);
+        gtk_widget_set_halign(btnBox, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(btnBox), close);
+        gtk_box_append(GTK_BOX(btnBox), help);
+        gtk_box_append(GTK_BOX(box), btnBox);
+        g_signal_connect_swapped(help, "clicked",
+            G_CALLBACK(medmOpenHelpBookmark), (gpointer)"#PVLimitsDialogBox");
+    }
+
+    g_signal_connect_swapped(win, "close-request",
+                             G_CALLBACK(medmPvLimitsCloseRequest), win);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
 void popupPvLimits(DisplayInfo *displayInfo)
 {
-    Record **records = NULL;
-    DlElement *pE;
-    DlLimits *pL;
-    char *pvName;
-    int count;
-
-  /* Create the dialog box if it has not been created */
-    if(!pvLimitsS) {
-	createPvLimitsDlg();
-	if(!pvLimitsS) {
-	    medmPostMsg(1,"popupPvLimits: Cannot create PV Limits dialog box\n");
-	    return;
-	}
-    }
-    executeTimePvLimitsElement = NULL;
-
-  /* Branch on EDIT or EXECUTE */
+    DlElement *el;
+    if(!displayInfo) return;
     if(globalDisplayListTraversalMode == DL_EDIT) {
-      /* Update the dialog box from the globalResourceBundle */
-	pL = &globalResourceBundle.limits;
-	resetPvLimitsDlg(pL, PV_LIMITS_EDIT_NAME, True);
-    } else {
-      /* Let the user pick the widget */
-	records = getPvInfoFromDisplay(displayInfo, &count, &pE);
-#if DEBUG_PVLIMITS
-	print("\npopupPvLimits: pE = %x\n",pE);
-#endif
-      /* Don't need the records, free them */
-	if(records) {
-	    free(records);
-	    records = NULL;
-	} else {
-	    resetPvLimitsDlg(NULL, NULL, True);
-	    return;   /* (Error messages have been sent) */
-	}
-      /* Do the Strip Chart differently */
-	if(pE->type == DL_StripChart) {
-	    executeTimeStripChartElement = pE;
-	    popupStripChartDataDialog();
-	    return;
-	}
-      /* Check if element is valid or if there is a getLimits method */
-	executeTimePvLimitsElement = pE;
-	pvName = NULL;
-	pL = NULL;
-	if(pE && pE->run && pE->run->getLimits) {
-	    pE->run->getLimits(pE, &pL, &pvName);
-	}
-	resetPvLimitsDlg(pL, pvName, True);
+        medmShowPvLimitsDialog(displayInfo, NULL);
+        return;
     }
-
-      /* Pop it up */
-    XtSetSensitive(pvLimitsS, True);
-    XtPopup(pvLimitsS, XtGrabNone);
+    el = medmGtkGetSelectedElement(displayInfo);
+    if(el) medmShowPvLimitsDialog(displayInfo, el);
 }
 
-/* Resets members of the limits struct argument.  Only affects the
-   limits struct. */
-void updatePvLimits(DlLimits *limits)
+
+/* ==== merged from medmDisplayListDialogGtk.c ==== */
+/*************************************************************************\
+* Copyright (c) 2002 The University of Chicago, as Operator of Argonne
+* National Laboratory.
+* Copyright (c) 2002 The Regents of the University of California, as
+* Operator of Los Alamos National Laboratory.
+* This file is distributed subject to a Software License Agreement found
+* in the file LICENSE that is included with this distribution.
+\*************************************************************************/
+/*
+ * GTK4 Display List dialog: lists open displays and allows raising or
+ * closing selected display windows.
+ */
+
+#include "medm.h"
+
+static GtkWidget *displayListWindow = NULL;
+static GtkWidget *displayListBox = NULL;
+
+static void displayListRaiseClicked(GtkButton *button, gpointer user_data)
 {
-  /* LOPR */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	limits->loprSrc = limits->loprSrc0;
+    GList *rows, *item;
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(!displayListBox) return;
+    rows = gtk_list_box_get_selected_rows(GTK_LIST_BOX(displayListBox));
+    for(item = rows; item; item = item->next) {
+        GtkListBoxRow *row = GTK_LIST_BOX_ROW(item->data);
+        DisplayInfo *di = (DisplayInfo *)g_object_get_data(G_OBJECT(row),
+                                                           "medm-display");
+        if(di && di->shell) {
+            currentDisplayInfo = di;
+            medmGtkPresentWindow(di);
+        }
     }
-    switch(limits->loprSrc) {
-    case PV_LIMITS_CHANNEL:
-	limits->lopr = limits->loprChannel;
-	break;
-    case PV_LIMITS_DEFAULT:
-	limits->lopr = limits->loprDefault;
-	break;
-    case PV_LIMITS_USER:
-	limits->lopr = limits->loprUser;
-	break;
-    }
-  /* HOPR */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	limits->hoprSrc = limits->hoprSrc0;
-    }
-    switch(limits->hoprSrc) {
-    case PV_LIMITS_CHANNEL:
-	limits->hopr = limits->hoprChannel;
-	break;
-    case PV_LIMITS_DEFAULT:
-	limits->hopr = limits->hoprDefault;
-	break;
-    case PV_LIMITS_USER:
-	limits->hopr = limits->hoprUser;
-	break;
-    }
-  /* PREC */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	limits->precSrc = limits->precSrc0;
-    }
-    switch(limits->precSrc) {
-    case PV_LIMITS_CHANNEL:
-	limits->prec = limits->precChannel;
-	break;
-    case PV_LIMITS_DEFAULT:
-	limits->prec = limits->precDefault;
-	break;
-    case PV_LIMITS_USER:
-	limits->prec = limits->precUser;
-	break;
-    }
+    g_list_free(rows);
 }
 
-/* Fills in the dialog from values in limits and pvName arguments */
-static void resetPvLimitsDlg(DlLimits *limits, char *pvName, Boolean doName)
+static void displayListCloseClicked(GtkButton *button, gpointer user_data)
 {
-    char string[1024];     /* Danger: Fixed length */
-    XmString xmString=NULL;
+    GList *rows, *item;
+    GPtrArray *displays;
+    guint i;
 
-#if DEBUG_PVLIMITS
-    print("\nresetPvLimitsDlg: limits=%x  pvName = |%s|\n",
-      limits, pvName?pvName:"NULL");
-    if(limits) {
-	print(" loprSrc=    %10s  hoprSrc=    %10s  precSrc=    %10s\n",
-	  stringValueTable[limits->loprSrc],
-	  stringValueTable[limits->hoprSrc],
-	  stringValueTable[limits->precSrc]);
-	print(" lopr=       %10g  hopr=       %10g  prec=       %10hd\n",
-	  limits->lopr,limits->hopr,limits->prec);
-	print(" loprChannel=%10g  hoprChannel=%10g  precChannel=%10hd\n",
-	  limits->loprChannel,limits->hoprChannel,limits->precChannel);
-	print(" loprDefault=%10g  hoprDefault=%10g  precDefault=%10hd\n",
-	  limits->loprDefault,limits->hoprDefault,limits->precDefault);
-	print(" loprUser=   %10g  hoprUser=   %10g  precUser=   %10hd\n",
-	  limits->loprUser,limits->hoprUser,limits->precUser);
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    if(!displayListBox) return;
+    rows = gtk_list_box_get_selected_rows(GTK_LIST_BOX(displayListBox));
+    displays = g_ptr_array_new();
+    for(item = rows; item; item = item->next) {
+        GtkListBoxRow *row = GTK_LIST_BOX_ROW(item->data);
+        DisplayInfo *di = (DisplayInfo *)g_object_get_data(G_OBJECT(row),
+                                                           "medm-display");
+        if(di) g_ptr_array_add(displays, di);
     }
-#endif
-
-  /* Fill in the dialog box parts */
-    if(limits) {
-      /* PvName */
-	if(doName) {
-	    if(pvName) {
-		xmString = XmStringCreateLocalized(pvName);
-	    } else {
-		xmString = XmStringCreateLocalized("Unknown");
-	    }
-	    XtVaSetValues(pvLimitsName,XmNlabelString,xmString,NULL);
-	    XmStringFree(xmString);
-	}
-      /* LOPR */
-	switch(limits->loprSrc) {
-	case PV_LIMITS_CHANNEL:
-	case PV_LIMITS_DEFAULT:
-	case PV_LIMITS_USER:
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		if(limits->loprSrc == PV_LIMITS_USER) {
-		    limits->loprSrc = PV_LIMITS_DEFAULT;
-		    limits->lopr = limits->loprDefault;
-		}
-	    }
-	    XtSetSensitive(pvLimitsLoprSrc, True);
-	    optionMenuSet(pvLimitsLoprSrc, limits->loprSrc-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(XtParent(pvLimitsLopr), True);
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		XtVaSetValues(pvLimitsLopr,XmNeditable,
-		  (limits->loprSrc == PV_LIMITS_DEFAULT)?True:False,NULL);
-	    } else {
-		XtVaSetValues(pvLimitsLopr,XmNeditable,
-		  (limits->loprSrc == PV_LIMITS_USER)?True:False,NULL);
-	    }
-	    cvtDoubleToString(limits->lopr, string, limits->prec);
-	    XmTextFieldSetString(pvLimitsLopr, string);
-	    break;
-	case PV_LIMITS_UNUSED:
-	    optionMenuSet(pvLimitsLoprSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(pvLimitsLoprSrc, False);
-	    cvtDoubleToString(limits->loprChannel, string, limits->prec);
-	    XmTextFieldSetString(pvLimitsLopr, string);
-	    XtSetSensitive(XtParent(pvLimitsLopr), False);
-	    break;
-	}
-      /* HOPR */
-	switch(limits->hoprSrc) {
-	case PV_LIMITS_CHANNEL:
-	case PV_LIMITS_DEFAULT:
-	case PV_LIMITS_USER:
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		if(limits->hoprSrc == PV_LIMITS_USER) {
-		    limits->hoprSrc = PV_LIMITS_DEFAULT;
-		    limits->hopr = limits->hoprDefault;
-		}
-	    }
-	    XtSetSensitive(pvLimitsHoprSrc, True);
-	    optionMenuSet(pvLimitsHoprSrc, limits->hoprSrc-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(XtParent(pvLimitsHopr), True);
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		XtVaSetValues(pvLimitsHopr,XmNeditable,
-		  (limits->hoprSrc == PV_LIMITS_DEFAULT)?True:False,NULL);
-	    } else {
-		XtVaSetValues(pvLimitsHopr,XmNeditable,
-		  (limits->hoprSrc == PV_LIMITS_USER)?True:False,NULL);
-	    }
-	    cvtDoubleToString(limits->hopr, string, limits->prec);
-	    XmTextFieldSetString(pvLimitsHopr, string);
-	    break;
-	case PV_LIMITS_UNUSED:
-	    optionMenuSet(pvLimitsHoprSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(pvLimitsHoprSrc, False);
-	    cvtDoubleToString(limits->hoprChannel, string, limits->prec);
-	    XmTextFieldSetString(pvLimitsHopr, string);
-	    XtSetSensitive(XtParent(pvLimitsHopr), False);
-	    break;
-	}
-      /* PREC */
-	switch(limits->precSrc) {
-	case PV_LIMITS_CHANNEL:
-	case PV_LIMITS_DEFAULT:
-	case PV_LIMITS_USER:
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		if(limits->precSrc == PV_LIMITS_USER) {
-		    limits->precSrc = PV_LIMITS_DEFAULT;
-		    limits->prec = limits->precDefault;
-		}
-	    }
-	    XtSetSensitive(pvLimitsPrecSrc, True);
-	    optionMenuSet(pvLimitsPrecSrc, limits->precSrc-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(XtParent(pvLimitsPrec), True);
-	    if(globalDisplayListTraversalMode == DL_EDIT) {
-		XtVaSetValues(pvLimitsPrec,XmNeditable,
-		  (limits->precSrc == PV_LIMITS_DEFAULT)?True:False,NULL);
-	    } else {
-		XtVaSetValues(pvLimitsPrec,XmNeditable,
-		  (limits->precSrc == PV_LIMITS_USER)?True:False,NULL);
-	    }
-	    cvtLongToString((long)limits->prec, string);
-	    XmTextFieldSetString(pvLimitsPrec, string);
-	    break;
-	case PV_LIMITS_UNUSED:
-	    optionMenuSet(pvLimitsPrecSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	    XtSetSensitive(pvLimitsPrecSrc, False);
-	    cvtLongToString((long)limits->precChannel, string);
-	    XmTextFieldSetString(pvLimitsPrec, string);
-	    XtSetSensitive(XtParent(pvLimitsPrec), False);
-	    break;
-	}
-    } else {
-      /* Standard default */
-      /* PvName */
-	if(doName) {
-	    if(pvName) {
-		xmString = XmStringCreateLocalized(pvName);
-	    } else {
-		xmString = XmStringCreateLocalized("Not Available");
-	    }
-	}
-	XtVaSetValues(pvLimitsName,XmNlabelString,xmString,NULL);
-	XmStringFree(xmString);
-      /* LOPR */
-	optionMenuSet(pvLimitsLoprSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	XtSetSensitive(pvLimitsLoprSrc, False);
-	XtSetSensitive(XtParent(pvLimitsLopr), False);
-	XmTextFieldSetString(pvLimitsLopr, "");
-      /* HOPR */
-	optionMenuSet(pvLimitsHoprSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	XtSetSensitive(pvLimitsHoprSrc, False);
-	XmTextFieldSetString(pvLimitsHopr, "");
-	XtSetSensitive(XtParent(pvLimitsHopr), False);
-      /* PREC */
-	optionMenuSet(pvLimitsPrecSrc, PV_LIMITS_CHANNEL-FIRST_PV_LIMITS_SRC);
-	XtSetSensitive(pvLimitsPrecSrc, False);
-	XmTextFieldSetString(pvLimitsPrec, "");
-	XtSetSensitive(XtParent(pvLimitsPrec), False);
+    g_list_free(rows);
+    for(i = 0; i < displays->len; i++) {
+        DisplayInfo *di = (DisplayInfo *)g_ptr_array_index(displays, i);
+        if(di->drawingArea) closeDisplay(di->drawingArea);
     }
-}
-
-/* Creates pvLimitsS */
-static void createPvLimitsDlg(void)
-{
-    Widget pane, w, wparent;
-    //Widget wsave;
-    XmString label, opt1, opt2, opt3;
-
-    if(pvLimitsS != NULL) {
-	return;
-    }
-
-    if(mainShell == NULL) return;
-
-    pvLimitsS = XtVaCreatePopupShell("pvLimitsS",
-      topLevelShellWidgetClass, mainShell,
-      XmNtitle, "PV Limits",
-      XmNdeleteResponse, XmDO_NOTHING,
-#if OMIT_RESIZE_HANDLES
-      XmNmwmDecorations,MWM_DECOR_ALL|MWM_DECOR_RESIZEH,
-    /* KE: The following is necessary for Exceed, which turns off the
-       resize function with the handles.  It should not be necessary */
-      XmNmwmFunctions, MWM_FUNC_ALL,
-#endif
-      NULL);
-    XmAddWMProtocolCallback(pvLimitsS,WM_DELETE_WINDOW,
-      wmCloseCallback,(XtPointer)OTHER_SHELL);
-
-    pane = XtVaCreateWidget("panel",
-      xmPanedWindowWidgetClass, pvLimitsS,
-      XmNseparatorOn, True,
-      XmNsashWidth, 1,
-      XmNsashHeight, 1,
-      NULL);
-
-  /* PV name */
-    w = XtVaCreateManagedWidget("label",
-      xmLabelWidgetClass, pane,
-      XmNalignment,XmALIGNMENT_CENTER,
-      NULL);
-    pvLimitsName = w;
-
-  /* LOPR */
-    wparent = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, pane,
-      XmNorientation, XmVERTICAL,
-      NULL);
-
-    w = XtVaCreateManagedWidget("Low Limit (LOPR)",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    label = XmStringCreateLocalized("Source:");
-    opt1 = XmStringCreateLocalized("Channel");
-    opt2 = XmStringCreateLocalized("Default");
-    opt3 = XmStringCreateLocalized("User Specified");
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', 0, pvLimitsDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt3, '\0', NULL, NULL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      XmNuserData, PV_LIMITS_LOPR_SRC_BTN,
-      NULL);
-    XtManageChild(w);
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-    XmStringFree(opt3);
-    pvLimitsLoprSrc = w;
-
-    //wsave = wparent;
-    w = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      NULL);
-    wparent = w;
-
-    w = XtVaCreateManagedWidget("Value:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNcolumns, 20,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, pvLimitsDialogCallback,
-      (XtPointer)PV_LIMITS_LOPR_BTN);
-    XtAddCallback(w, XmNmodifyVerifyCallback, textFieldFloatVerifyCallback,
-      NULL);
-    XtAddCallback(w, XmNlosingFocusCallback, pvLimitsLosingFocusCallback,
-      NULL);
-      pvLimitsLopr = w;
-
-  /* HOPR */
-    wparent = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, pane,
-      XmNorientation, XmVERTICAL,
-      NULL);
-
-    w = XtVaCreateManagedWidget("High Limit (HOPR)",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    label = XmStringCreateLocalized("Source:");
-    opt1 = XmStringCreateLocalized("Channel");
-    opt2 = XmStringCreateLocalized("Default");
-    opt3 = XmStringCreateLocalized("User Specified");
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', 0, pvLimitsDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt3, '\0', NULL, NULL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      XmNuserData, PV_LIMITS_HOPR_SRC_BTN,
-      NULL);
-    XtManageChild(w);
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-    XmStringFree(opt3);
-    pvLimitsHoprSrc = w;
-
-    //wsave = wparent;
-    w = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      NULL);
-    wparent = w;
-
-    w = XtVaCreateManagedWidget("Value:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNcolumns, 20,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, pvLimitsDialogCallback,
-      (XtPointer)PV_LIMITS_HOPR_BTN);
-    XtAddCallback(w, XmNmodifyVerifyCallback, textFieldFloatVerifyCallback,
-      NULL);
-    XtAddCallback(w, XmNlosingFocusCallback, pvLimitsLosingFocusCallback,
-      NULL);
-    pvLimitsHopr = w;
-
-  /* PREC */
-    wparent = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, pane,
-      XmNorientation, XmVERTICAL,
-      NULL);
-
-    w = XtVaCreateManagedWidget("Precision (PREC)",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    label = XmStringCreateLocalized("Source:");
-    opt1 = XmStringCreateLocalized("Channel");
-    opt2 = XmStringCreateLocalized("Default");
-    opt3 = XmStringCreateLocalized("User Specified");
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', 0, pvLimitsDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt3, '\0', NULL, NULL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      XmNuserData, PV_LIMITS_PREC_SRC_BTN,
-      NULL);
-    XtManageChild(w);
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-    XmStringFree(opt3);
-    pvLimitsPrecSrc = w;
-
-    //wsave = wparent;
-    w = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      XmNmarginWidth, PV_LIMITS_INDENT,
-      NULL);
-    wparent = w;
-
-    w = XtVaCreateManagedWidget("Value:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNcolumns, 20,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, pvLimitsDialogCallback,
-      (XtPointer)PV_LIMITS_PREC_BTN);
-    XtAddCallback(w, XmNmodifyVerifyCallback, textFieldFloatVerifyCallback,
-      NULL);
-    XtAddCallback(w, XmNlosingFocusCallback, pvLimitsLosingFocusCallback,
-      NULL);
-    pvLimitsPrec = w;
-
-  /* Action area */
-    wparent = XtVaCreateManagedWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 5,
-      XmNskipAdjust, True,
-      NULL);
-
-    w = XtVaCreateManagedWidget("Close",
-      xmPushButtonWidgetClass, wparent,
-      XmNtopAttachment, XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment, XmATTACH_POSITION,
-      XmNleftPosition, 1,
-      XmNrightAttachment, XmATTACH_POSITION,
-      XmNrightPosition, 2,
-      NULL);
-    XtAddCallback(w,XmNactivateCallback,pvLimitsDialogCallback,
-      (XtPointer)PV_LIMITS_CLOSE_BTN);
-
-    w = XtVaCreateManagedWidget("Help",
-      xmPushButtonWidgetClass, wparent,
-      XmNtopAttachment, XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment, XmATTACH_POSITION,
-      XmNleftPosition, 3,
-      XmNrightAttachment, XmATTACH_POSITION,
-      XmNrightPosition, 4,
-      NULL);
-    XtAddCallback(w,XmNactivateCallback,pvLimitsDialogCallback,
-      (XtPointer)PV_LIMITS_HELP_BTN);
-
-    XtManageChild(pane);
-}
-
-/* Sets the values in the globalResourceBundle or the
-   executeTimePvLimitsElement when controls in the dialog are
-   activated */
-static void pvLimitsDialogCallback(Widget w, XtPointer cd , XtPointer cbs)
-{
-    int type = (intptr_t)cd;
-    uintptr_t userData;
-    int button=0, src;
-    double val;
-    short sval;
-    DlElement *pE=NULL;
-    DlLimits *pL = NULL;
-    char *pvName;
-    char *string;
-
-#if DEBUG_PVLIMITS
-    print("\npvLimitsDialogCallback: type=%d\n",type);
-#endif
-
-  /* Get limits pointer */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	pL = &globalResourceBundle.limits;
-    } else {
-      /* Check if executeTimePvLimitsElement is still valid
-       *   It should be, but be safe */
-	if(executeTimePvLimitsElement == NULL) {
-	    medmPostMsg(1,"pvLimitsDialogCallback: Element is no longer valid\n");
-	    XtPopdown(pvLimitsS);
-	    return;
-	}
-	pE = executeTimePvLimitsElement;
-	if(pE && pE->run && pE->run->getLimits) {
-	    pE->run->getLimits(pE, &pL, &pvName);
-	    if(!pL) {
-		medmPostMsg(1,"pvLimitsDialogCallback: Element does not have limits\n");
-		XtPopdown(pvLimitsS);
-		return;
-	    }
-	}
-    }
-
-  /* If the type is less than 3, the callback comes from an option menu button
-   *   Find the real type from the userData of the RC parent of the button */
-    if(type < 3) {
-	button=type;
-	/*XtVaGetValues(XtParent(w), XmNuserData, &type,NULL);*/
-	XtVaGetValues(XtParent(w), XmNuserData, &userData,NULL);
-	type = (int)userData;
-#if DEBUG_PVLIMITS
-	print("  Type is really %d, button is %d\n",type,button);
-#endif
-    }
-
-    switch(type) {
-    case PV_LIMITS_LOPR_SRC_BTN:
-	src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + button);
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(button == 2) {
-	      /* Don't allow setting user-specified, revert to channel */
-		optionMenuSet(pvLimitsLoprSrc, 0);
-		src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + 0);
-		XBell(display,50);
-	    }
-	    pL->loprSrc0 = src;
-	}
-	pL->loprSrc = src;
-	break;
-    case PV_LIMITS_HOPR_SRC_BTN:
-	src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + button);
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(button == 2) {
-	      /* Don't allow setting user-specified, revert to channel */
-		optionMenuSet(pvLimitsHoprSrc, 0);
-		src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + 0);
-		XBell(display,50);
-	    }
-	    pL->hoprSrc0 = src;
-	}
-	pL->hoprSrc = src;
-	break;
-    case PV_LIMITS_PREC_SRC_BTN:
-	src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + button);
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(button == 2) {
-	      /* Don't allow setting user-specified, revert to channel */
-		optionMenuSet(pvLimitsPrecSrc, 0);
-		src = (PvLimitsSrc_t)(FIRST_PV_LIMITS_SRC + 0);
-		XBell(display,50);
-	    }
-	    pL->precSrc0 = src;
-	}
-	pL->precSrc = src;
-	break;
-    case PV_LIMITS_LOPR_BTN:
-	string = XmTextFieldGetString(pvLimitsLopr);
-	val = atof(string);
-	XtFree(string);
-	src = pL->loprSrc;
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(src == PV_LIMITS_DEFAULT) {
-		pL->loprDefault = val;
-		pL->lopr = val;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	} else {
-	    if(src == PV_LIMITS_USER) {
-		pL->loprUser = val;
-		pL->lopr = val;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	}
-	break;
-    case PV_LIMITS_HOPR_BTN:
-	string = XmTextFieldGetString(pvLimitsHopr);
-	val = atof(string);
-	XtFree(string);
-	src = pL->hoprSrc;
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(src == PV_LIMITS_DEFAULT) {
-		pL->hoprDefault = val;
-		pL->hopr = val;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	} else {
-	    if(src == PV_LIMITS_USER) {
-		pL->hoprUser = val;
-		pL->hopr = val;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	}
-	break;
-    case PV_LIMITS_PREC_BTN:
-	string =XmTextFieldGetString(pvLimitsPrec);
-	sval = atoi(string);
-	XtFree(string);
-	if(sval < 0) {
-	    sval = 0;
-	    XBell(display,50);
-	} else if(sval > 17) {
-	    sval = 17;
-	    XBell(display,50);
-	}
-	src = pL->precSrc;
-	if(globalDisplayListTraversalMode == DL_EDIT) {
-	    if(src == PV_LIMITS_DEFAULT) {
-		pL->precDefault = sval;
-		pL->prec = sval;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	} else {
-	    if(src == PV_LIMITS_USER) {
-		pL->precUser = sval;
-		pL->prec = sval;
-	    } else {
-		XBell(display,50);
-		return;
-	    }
-	}
-	break;
-
-      /* These are the buttons at the bottom */
-    case  PV_LIMITS_CLOSE_BTN:
-	executeTimePvLimitsElement = NULL;
-	XtPopdown(pvLimitsS);
-	return;
-    case  PV_LIMITS_HELP_BTN:
-	callBrowser(medmHelpPath,"#PVLimitsDialogBox");
-	return;
-    }
-
-  /* Reset the dialog box */
-    updatePvLimits(pL);
-    resetPvLimitsDlg(pL, NULL, False);
-
-  /* Update from globalResourceBundle for EDIT mode
-   *   EXECUTE mode already done */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	DisplayInfo *cdi=currentDisplayInfo;
-
-	DlElement *dlElement = FirstDlElement(
-	  cdi->selectedDlElementList);
-	unhighlightSelectedElements();
-	while(dlElement) {
-	    updateElementFromGlobalResourceBundle(
-	      dlElement->structure.element);
-	    dlElement = dlElement->next;
-	}
-	dmTraverseNonWidgetsInDisplayList(cdi);
-	highlightSelectedElements();
-    } else {
-	DisplayInfo *cdi=currentDisplayInfo;
-
-	if(pE) {
-	    if(pE->updateType == DYNAMIC_GRAPHIC) {
-	      /* The textUpdate is the only case -- make it update */
-		UpdateTask *pT=getUpdateTaskFromElement(pE);
-
-		if(pT) updateTaskMarkUpdate(pT);
-	    } else {
-	      /* It should be a widget -- execute it */
-		if(pE->run && pE->run->execute) pE->run->execute(cdi, pE);
-	    }
-	}
-    }
-}
-
-/* Resets the text entries from the globalResourceBundle or the
-   executeTimePvLimitsElement */
-static void pvLimitsLosingFocusCallback(Widget w, XtPointer cd , XtPointer cbs)
-{
-    char string[1024];     /* Danger: Fixed length */
-    DlElement *pE;
-    DlLimits *pL;
-    char *pvName;
-
-#if DEBUG_PVLIMITS
-    print("\npvLimitsLosingFocusCallback: w=%x pvLimitsLopr=%x "
-      "pvLimitsHopr=%x pvLimitsPrec=%x\n",
-      pvLimitsLopr,pvLimitsHopr,pvLimitsPrec);
-#endif
-  /* Get limits pointer */
-    if(globalDisplayListTraversalMode == DL_EDIT) {
-	pL = &globalResourceBundle.limits;
-    } else {
-      /* Check if executeTimePvLimitsElement is still valid
-       *   It should be, but be safe */
-	if(executeTimePvLimitsElement == NULL) {
-	    return;
-	}
-	pE = executeTimePvLimitsElement;
-	if(pE && pE->run && pE->run->getLimits) {
-	    pE->run->getLimits(pE, &pL, &pvName);
-	    if(!pL) {
-		return;
-	    }
-	}
-    }
-
-  /* Reset the text entries */
-    if(w == pvLimitsLopr) {
-	cvtDoubleToString(pL->lopr, string, pL->prec);
-	XmTextFieldSetString(pvLimitsLopr, string);
-    } else if(w == pvLimitsHopr) {
-	cvtDoubleToString(pL->hopr, string, pL->prec);
-	XmTextFieldSetString(pvLimitsHopr, string);
-    } else if(w == pvLimitsPrec) {
-	cvtLongToString((long)pL->prec, string);
-	XmTextFieldSetString(pvLimitsPrec, string);
-    }
-}
-
-/*** Display list dialog routines ***/
-
-void createDisplayListDlg(void)
-{
-    Widget w, pane, actionArea;
-    XmString xmString;
-    char string[80];
-    Arg args[10];
-    int nargs;
-
-    if(displayListS) return;
-    if(mainShell == NULL) return;
-
-    displayListS = XtVaCreatePopupShell("displayListS",
-      topLevelShellWidgetClass, mainShell,
-      XmNtitle, "Display List",
-      XmNdeleteResponse, XmDO_NOTHING,
-      NULL);
-    XmAddWMProtocolCallback(displayListS,WM_DELETE_WINDOW,
-      wmCloseCallback,(XtPointer)OTHER_SHELL);
-
-  /* Create paned window */
-    pane = XtVaCreateManagedWidget("panel",
-      xmPanedWindowWidgetClass, displayListS,
-      XmNsashWidth, 1,
-      XmNsashHeight, 1,
-      NULL);
-
-  /* Create label 1 */
-    sprintf(string,"DISPLAYS (MEDM PID: %d Window ID: 0x%x)",
-      getpid(),(unsigned int)XtWindow(mainShell));
-    xmString = XmStringCreateLocalized(string);
-    w = XtVaCreateManagedWidget("label",
-      xmLabelWidgetClass, pane,
-      XmNlabelString, xmString,
-      XmNskipAdjust, True,
-      NULL);
-    XmStringFree(xmString);
-
-  /* Create list box 1 */
-    nargs = 0;
-    XtSetArg(args[nargs], XmNvisibleItemCount,  5); nargs++;
-    XtSetArg(args[nargs], XmNskipAdjust, False); nargs++;
-    XtSetArg(args[nargs], XmNlistSizePolicy, XmRESIZE_IF_POSSIBLE); nargs++;
-    XtSetArg(args[nargs], XmNselectionPolicy, XmMULTIPLE_SELECT); nargs++;
-    displayListBox1 = XmCreateScrolledList(pane, "displayListBox1",
-      args, nargs);
-    XtManageChild(displayListBox1);
-
-  /* Create action area 1 */
-    actionArea = XtVaCreateManagedWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 5,
-      XmNskipAdjust, True,
-      NULL);
-
-    w = XtVaCreateManagedWidget("Raise Display",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     1,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    2,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, displayListDlgCb,
-      (XtPointer)DISPLAY_LIST_RAISE_BTN);
-
-    w = XtVaCreateManagedWidget("Close Display",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     3,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    4,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, displayListDlgCb,
-      (XtPointer)DISPLAY_LIST_CLOSE1_BTN);
-
-#if DEBUG_DISPLAY_LIST
-  /* Create label 2 */
-    xmString = XmStringCreateLocalized("SAVED DISPLAYS");
-    w = XtVaCreateManagedWidget("label",
-      xmLabelWidgetClass, pane,
-      XmNlabelString, xmString,
-      XmNskipAdjust, True,
-      NULL);
-    XmStringFree(xmString);
-
-  /* Create list box 2 */
-    nargs = 0;
-    XtSetArg(args[nargs], XmNvisibleItemCount,  5); nargs++;
-    XtSetArg(args[nargs], XmNskipAdjust, True); nargs++;
-    XtSetArg(args[nargs], XmNlistSizePolicy, XmRESIZE_IF_POSSIBLE); nargs++;
-    XtSetArg(args[nargs], XmNselectionPolicy, XmMULTIPLE_SELECT); nargs++;
-    displayListBox2 = XmCreateScrolledList(pane, "displayListBox2",
-      args, nargs);
-    XtManageChild(displayListBox2);
-
-  /* Create dummy action area */
-    actionArea = XtVaCreateManagedWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 7,
-      XmNskipAdjust, True,
-      NULL);
-#endif
-
-#if 0
-  /* Create dummy action area */
-    actionArea = XtVaCreateManagedWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 7,
-      XmNskipAdjust, True,
-      NULL);
-#endif
-
-  /* Create action area */
-    actionArea = XtVaCreateManagedWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 7,
-      XmNskipAdjust, True,
-      NULL);
-
-    w = XtVaCreateManagedWidget("Close",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     1,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    2,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, displayListDlgCb,
-      (XtPointer)DISPLAY_LIST_CLOSE_BTN);
-
-    w = XtVaCreateManagedWidget("Refresh",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     3,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    4,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, displayListDlgCb,
-      (XtPointer)DISPLAY_LIST_REFRESH_BTN);
-
-    w = XtVaCreateManagedWidget("Help",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     5,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    6,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, displayListDlgCb,
-      (XtPointer)DISPLAY_LIST_HELP_BTN);
-
-  /* Initialize */
+    g_ptr_array_free(displays, TRUE);
     refreshDisplayListDlg();
+}
+
+static void displayListRefreshClicked(GtkButton *button, gpointer user_data)
+{
+    UNREFERENCED(button);
+    UNREFERENCED(user_data);
+    refreshDisplayListDlg();
+}
+
+static void displayListCloseWindowClicked(GtkButton *button,
+                                          gpointer user_data)
+{
+    UNREFERENCED(button);
+    if(user_data) gtk_window_destroy(GTK_WINDOW(user_data));
+}
+
+static gboolean displayListCloseRequest(GtkWindow *window, gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    if(GTK_WIDGET(window) == displayListWindow) {
+        displayListWindow = NULL;
+        displayListBox = NULL;
+    }
+    gtk_window_destroy(window);
+    return TRUE;
 }
 
 void refreshDisplayListDlg(void)
 {
-#define MAX_LENGTH 256
     DisplayInfo *di;
-    XmString xmString;
-    int i, len;
-    char string[MAX_LENGTH];     /* Danger fixed length */
+    GtkWidget *child;
 
-    if(!displayListS) return;
-
-  /* Display list */
-    XmListDeleteAllItems(displayListBox1);
-    di = displayInfoListHead->next;
-    while(di) {
-	strcpy(string,di->dlFile->name);
-	for(i=0; i < di->numNameValues; i++) {
-	    len = strlen(string) +
-	      strlen(di->nameValueTable[i].name) +
-	      strlen(di->nameValueTable[i].value) + 2;
-	    if(len >= MAX_LENGTH) break;
-	    snprintf(string + strlen(string), sizeof(string) - strlen(string), " %s=%s",
-	      di->nameValueTable[i].name,  di->nameValueTable[i].value);
-	}
-	xmString = XmStringCreateLocalized(string);
-	XmListAddItemUnselected(displayListBox1, xmString, 0);
-	XmStringFree(xmString);
-	di = di->next;
+    if(!displayListBox) return;
+    child = gtk_widget_get_first_child(displayListBox);
+    while(child) {
+        GtkWidget *next = gtk_widget_get_next_sibling(child);
+        gtk_list_box_remove(GTK_LIST_BOX(displayListBox), child);
+        child = next;
     }
+    if(!displayInfoListHead) return;
+    for(di = displayInfoListHead->next; di; di = di->next) {
+        char text[MAX_TOKEN_LENGTH * 2];
+        GtkWidget *row, *label;
+        int i;
 
-#if DEBUG_DISPLAY_LIST
-  /* Display save list */
-    XmListDeleteAllItems(displayListBox2);
-    di = displayInfoSaveListHead->next;
-    while(di) {
-	strcpy(string,di->dlFile->name);
-	for(i=0; i < di->numNameValues; i++) {
-	    len = strlen(string) +
-	      strlen(di->nameValueTable[i].name) +
-	      strlen(di->nameValueTable[i].value) + 2;
-	    if(len >= MAX_LENGTH) break;
-	    sprintf(string,"%s %s=%s", string,
-	      di->nameValueTable[i].name,  di->nameValueTable[i].value);
-	}
-	xmString = XmStringCreateLocalized(string);
-	XmListAddItemUnselected(displayListBox2, xmString, 0);
-	XmStringFree(xmString);
-	di = di->next;
+        if(di->dlFile && di->dlFile->name[0]) {
+            g_strlcpy(text, di->dlFile->name, sizeof(text));
+        } else {
+            g_strlcpy(text, "(unnamed display)", sizeof(text));
+        }
+        for(i = 0; i < di->numNameValues; i++) {
+            if(!di->nameValueTable) break;
+            if(strlen(text) + strlen(di->nameValueTable[i].name) +
+               strlen(di->nameValueTable[i].value) + 4 >= sizeof(text)) break;
+            strcat(text, " ");
+            strcat(text, di->nameValueTable[i].name);
+            strcat(text, "=");
+            strcat(text, di->nameValueTable[i].value);
+        }
+        row = gtk_list_box_row_new();
+        label = gtk_label_new(text);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+        gtk_widget_set_margin_start(label, 4);
+        gtk_widget_set_margin_end(label, 4);
+        gtk_widget_set_margin_top(label, 2);
+        gtk_widget_set_margin_bottom(label, 2);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), label);
+        g_object_set_data(G_OBJECT(row), "medm-display", di);
+        gtk_list_box_append(GTK_LIST_BOX(displayListBox), row);
     }
-#endif
-#undef MAX_LENGTH
 }
 
 void popupDisplayListDlg(void)
 {
-  /* Create the dialog box if it has not been created */
-    if(!displayListS) {
-	createDisplayListDlg();
-    }
+    GtkWidget *win, *box, *topLabel, *scroll, *buttons, *raiseBtn;
+    GtkWidget *closeDispBtn, *refreshBtn, *closeBtn;
+    char title[128];
+    GList *only;
 
-  /* Refresh and pop it up */
-    if(displayListS) {
-	refreshDisplayListDlg();
-	XtSetSensitive(displayListS, True);
-      /* Make sure it comes up on the current workspace */
-      /* KE: This appears to work and deiconify if iconic */
-	if(XtIsRealized(displayListS)) {
-	    XMapRaised(display, XtWindow(displayListS));
-	}
-      /* Pop it up */
-	XtPopup(displayListS, XtGrabNone);
+    if(displayListWindow) {
+        gtk_window_present(GTK_WINDOW(displayListWindow));
+        refreshDisplayListDlg();
+        return;
     }
+    win = medmGtkCreateUtilityWindow("Display List");
+    displayListWindow = win;
+    g_object_add_weak_pointer(G_OBJECT(win), (gpointer *)&displayListWindow);
+    gtk_window_set_default_size(GTK_WINDOW(win), 446, 156);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+
+    snprintf(title, sizeof(title), "DISPLAYS (MEDM PID: %d)",
+             (int)getpid());
+    topLabel = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(topLabel), 0.0);
+    gtk_box_append(GTK_BOX(box), topLabel);
+
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    displayListBox = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(displayListBox),
+                                    GTK_SELECTION_MULTIPLE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),
+                                  displayListBox);
+    gtk_box_append(GTK_BOX(box), scroll);
+
+    buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    raiseBtn = gtk_button_new_with_label("Raise Display");
+    closeDispBtn = gtk_button_new_with_label("Close Display");
+    refreshBtn = gtk_button_new_with_label("Refresh");
+    closeBtn = gtk_button_new_with_label("Close");
+    gtk_box_append(GTK_BOX(buttons), raiseBtn);
+    gtk_box_append(GTK_BOX(buttons), closeDispBtn);
+    {
+        GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_hexpand(spacer, TRUE);
+        gtk_box_append(GTK_BOX(buttons), spacer);
+    }
+    gtk_box_append(GTK_BOX(buttons), refreshBtn);
+    gtk_box_append(GTK_BOX(buttons), closeBtn);
+    gtk_box_append(GTK_BOX(box), buttons);
+
+    g_signal_connect(raiseBtn, "clicked",
+                     G_CALLBACK(displayListRaiseClicked), NULL);
+    g_signal_connect(closeDispBtn, "clicked",
+                     G_CALLBACK(displayListCloseClicked), NULL);
+    g_signal_connect(refreshBtn, "clicked",
+                     G_CALLBACK(displayListRefreshClicked), NULL);
+    g_signal_connect(closeBtn, "clicked",
+                     G_CALLBACK(displayListCloseWindowClicked), win);
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(displayListCloseRequest), NULL);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    refreshDisplayListDlg();
+    only = NULL;
+    UNREFERENCED(only);
+    gtk_window_present(GTK_WINDOW(win));
 }
 
-static void displayListDlgCb(Widget w, XtPointer clientData,
-  XtPointer callData)
+
+/* ==== merged from medmPrintGtk.c ==== */
+/*************************************************************************\
+* Copyright (c) 2002 The University of Chicago, as Operator of Argonne
+* National Laboratory.
+* Copyright (c) 2002 The Regents of the University of California, as
+* Operator of Los Alamos National Laboratory.
+* This file is distributed subject to a Software License Agreement found
+* in the file LICENSE that is included with this distribution.
+\*************************************************************************/
+/*
+ * GTK4/Cairo printing and image export for MEDM.
+ *
+ * Printing uses GtkPrintOperation with the normal GTK print dialog and
+ * platform print backends (CUPS on Unix, Win32 on Windows).  Pages are
+ * rendered directly with Cairo through the "draw-page" signal.  The same
+ * rendering helper also supports exporting PostScript, PDF, or PNG files;
+ * the legacy print options (printOrientation, printSize, printTitle,
+ * printWidth, printHeight, printDate, printTime) control the layout.
+ */
+
+#include "medm.h"
+
+#include <time.h>
+#include <cairo-ps.h>
+#include <cairo-pdf.h>
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+static void medmPrintFormatError(DisplayInfo *di, const char *fmt, ...)
 {
-    int button = (intptr_t)clientData;
-    DisplayInfo *di, *diNext;
-    Boolean status;
-    int *positionList = NULL;
-    int i, j, positionCount;
+    va_list ap;
+    char *msg;
 
-    switch(button) {
-    case DISPLAY_LIST_RAISE_BTN:
-    case DISPLAY_LIST_CLOSE1_BTN:
-	status = XmListGetSelectedPos(displayListBox1, &positionList,
-	  &positionCount);
-	if(status) {
-	    di = displayInfoListHead->next;
-	    i = 1;
-	    while(di) {
-		diNext = di->next;
-		for(j=0; j < positionCount; j++) {
-		    if(i == positionList[j]) {
-		      /* Item is selected */
-			switch(button) {
-			case DISPLAY_LIST_RAISE_BTN:
-			  /* Make sure it changes workspaces, too */
-#if 1
-			    if(di && di->shell && XtIsRealized(di->shell)) {
-				XMapRaised(display, XtWindow(di->shell));
-			    }
-#else
-			  /* KE: Doesn't work on WIN32 */
-			    XtPopdown(di->shell);
-			    XtPopup(di->shell, XtGrabNone);
-#endif
-			    break;
-			case DISPLAY_LIST_CLOSE1_BTN:
-			  /* KE: Use closeDisplay instead of
-			   *   dmRemoveDisplayInfo(di) same as for menu items */
-			    closeDisplay(di->shell);
-			    break;
-			}
-		    }
-		}
-		di = diNext; i++;
-	    }
-	    if(positionList) XFree(positionList);
-	    refreshDisplayListDlg();
-	} else {
-	    XBell(display,50); XBell(display,50); XBell(display,50);
-	}
-	break;
-    case DISPLAY_LIST_CLOSE_BTN:
-	if(displayListS != NULL) {
-	    XtPopdown(displayListS);
-	}
-	break;
-    case DISPLAY_LIST_REFRESH_BTN:
-	refreshDisplayListDlg();
-	break;
-    case DISPLAY_LIST_HELP_BTN:
-	callBrowser(medmHelpPath,"#DisplayListDialogBox");
-	break;
+    va_start(ap, fmt);
+    msg = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    if(!msg) return;
+    medmPrintf(1, "\nmedmPrint: %s\n", msg);
+    medmShowMessageDialog(di, "Print", msg);
+    g_free(msg);
+}
+
+static void medmPrintDisplaySize(DisplayInfo *di, double *width,
+                                 double *height)
+{
+    DlElement *pD = NULL;
+    double w = 0.0, h = 0.0;
+
+    if(di && di->dlElementList) {
+        pD = FirstDlElement(di->dlElementList);
+    }
+    if(pD && pD->type == DL_Display) {
+        w = pD->structure.display->object.width;
+        h = pD->structure.display->object.height;
+    }
+    if((w <= 0.0 || h <= 0.0) && di && di->drawingArea) {
+        int ww = gtk_widget_get_width(di->drawingArea);
+        int wh = gtk_widget_get_height(di->drawingArea);
+        if(ww > 0 && wh > 0) {
+            w = ww;
+            h = wh;
+        }
+    }
+    if(w <= 0.0) w = 640.0;
+    if(h <= 0.0) h = 480.0;
+    *width = w;
+    *height = h;
+}
+
+static void medmPrintGetTitle(DisplayInfo *di, char *out, size_t outSize)
+{
+    const char *name = (di && di->dlFile) ? di->dlFile->name : "";
+    char *base = NULL;
+
+    if(!out || outSize == 0) return;
+    out[0] = '\0';
+    switch(printTitle) {
+    case PRINT_TITLE_NONE:
+        break;
+    case PRINT_TITLE_SHORT_NAME:
+        base = shortName((char *)name);
+        if(base && *base) g_strlcpy(out, base, outSize);
+        break;
+    case PRINT_TITLE_LONG_NAME:
+        if(name && *name) g_strlcpy(out, name, outSize);
+        break;
+    case PRINT_TITLE_SPECIFIED:
+        if(*printTitleString) {
+            g_strlcpy(out, printTitleString, outSize);
+        }
+        break;
+    default:
+        break;
     }
 }
 
-/*** Print Setup ***/
+static void medmPrintDateTime(char *dateBuf, size_t dateSize,
+                              char *timeBuf, size_t timeSize)
+{
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+
+    if(!t) {
+        if(dateBuf && dateSize) dateBuf[0] = '\0';
+        if(timeBuf && timeSize) timeBuf[0] = '\0';
+        return;
+    }
+    /* "Jan 31, 1989" and "12:01:03", matching xwd2ps output. */
+    strftime(dateBuf, dateSize, "%b %e, %Y", t);
+    strftime(timeBuf, timeSize, "%H:%M:%S", t);
+}
+
+static void medmPrintPageText(cairo_t *cr, const char *text, double x,
+                              double y, double pointSize, int align)
+{
+    cairo_text_extents_t ext;
+
+    if(!text || !*text) return;
+    cairo_save(cr);
+    cairo_select_font_face(cr, "Times", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, pointSize);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    cairo_text_extents(cr, text, &ext);
+    if(align == 1) {
+        x -= ext.x_advance / 2.0;
+    } else if(align == 2) {
+        x -= ext.x_advance;
+    }
+    cairo_move_to(cr, x, y);
+    cairo_show_text(cr, text);
+    cairo_restore(cr);
+}
+
+/* Paper dimensions in points (1/72 inch), using the original MEDM tables. */
+static void medmPrintPaperSize(double *pageW, double *pageH)
+{
+    double wIn = 8.5, hIn = 11.0;
+
+    switch(printSize) {
+    case PRINT_B:  wIn = 11.0; hIn = 17.0; break;
+    case PRINT_A3: wIn = 11.7; hIn = 16.6; break;
+    case PRINT_A4: wIn = 8.3;  hIn = 11.7; break;
+    case PRINT_A:
+    default:       wIn = 8.5;  hIn = 11.0; break;
+    }
+    if(printOrientation == PRINT_LANDSCAPE) {
+        double tmp = wIn;
+        wIn = hIn;
+        hIn = tmp;
+    }
+    *pageW = wIn * 72.0;
+    *pageH = hIn * 72.0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                          */
+/* ------------------------------------------------------------------ */
+static Boolean medmRenderDisplayPng(DisplayInfo *di, const char *filename)
+{
+    double dispW, dispH;
+    int pw, ph;
+    cairo_surface_t *surface;
+    cairo_t *cr;
+    cairo_status_t status;
+
+    medmPrintDisplaySize(di, &dispW, &dispH);
+    pw = MAX(1, (int)(dispW + 0.5));
+    ph = MAX(1, (int)(dispH + 0.5));
+
+    surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        medmPrintFormatError(di, "Cannot create image surface");
+        return False;
+    }
+    cr = cairo_create(surface);
+    cairo_scale(cr, (double)pw / dispW, (double)ph / dispH);
+    cairo_rectangle(cr, 0.0, 0.0, dispW, dispH);
+    cairo_clip(cr);
+    medmGtkDrawDisplayContent(di, cr);
+    cairo_destroy(cr);
+
+    status = cairo_surface_write_to_png(surface, filename);
+    cairo_surface_destroy(surface);
+    if(status != CAIRO_STATUS_SUCCESS) {
+        medmPrintFormatError(di, "Cannot write PNG file \"%s\": %s",
+                             filename, cairo_status_to_string(status));
+        return False;
+    }
+    return True;
+}
+
+/* Render one printable page (display content + optional date/title/time
+ * header) into cr.  The drawing area is pageW x pageH in points, origin at
+ * top-left, with an optional internal margin in points. */
+static void medmPrintDrawPageContent(DisplayInfo *di, cairo_t *cr,
+                                     double pageW, double pageH,
+                                     const char *title, double margin)
+{
+    double dispW, dispH;
+    double headerH;
+    double maxW, maxH, contentTop, contentH;
+    double imgW, imgH, imgX, imgY;
+    double scale = 1.0;
+    Boolean haveHeader;
+
+    if(!di || !cr) return;
+    medmPrintDisplaySize(di, &dispW, &dispH);
+
+    haveHeader = ((title && *title) || printDate || printTime) ? True : False;
+    headerH = haveHeader ? 24.0 : 0.0;
+    maxW = MAX(1.0, pageW - 2.0 * margin);
+    maxH = MAX(1.0, pageH - 2.0 * margin - headerH);
+    contentTop = margin + headerH;
+    contentH = MAX(1.0, pageH - margin - contentTop);
+
+    if(printWidth > 0.0 && printHeight > 0.0) {
+        imgW = printWidth * 72.0;
+        imgH = printHeight * 72.0;
+    } else if(printWidth > 0.0) {
+        imgW = printWidth * 72.0;
+        imgH = imgW * dispH / dispW;
+    } else if(printHeight > 0.0) {
+        imgH = printHeight * 72.0;
+        imgW = imgH * dispW / dispH;
+    } else {
+        scale = MIN(maxW / dispW, maxH / dispH);
+        imgW = dispW * scale;
+        imgH = dispH * scale;
+    }
+    /* Keep the image on the page while preserving aspect ratio. */
+    if(imgW > maxW) {
+        scale = maxW / imgW;
+        imgW *= scale;
+        imgH *= scale;
+    }
+    if(imgH > maxH) {
+        scale = maxH / imgH;
+        imgW *= scale;
+        imgH *= scale;
+    }
+    if(imgW < 1.0) imgW = 1.0;
+    if(imgH < 1.0) imgH = 1.0;
+    imgX = (pageW - imgW) / 2.0;
+    imgY = contentTop + (contentH - imgH) / 2.0;
+
+    /* Render the display content scaled into the page image rectangle. */
+    cairo_save(cr);
+    cairo_translate(cr, imgX, imgY);
+    cairo_scale(cr, imgW / dispW, imgH / dispH);
+    cairo_rectangle(cr, 0.0, 0.0, dispW, dispH);
+    cairo_clip(cr);
+    medmGtkDrawDisplayContent(di, cr);
+    cairo_restore(cr);
+
+    /* Date, title and time immediately above the image. */
+    if(haveHeader) {
+        double baseline = imgY - 3.6; /* 0.05 inch above image */
+        char dateBuf[64], timeBuf[64];
+        medmPrintDateTime(dateBuf, sizeof(dateBuf), timeBuf, sizeof(timeBuf));
+        if(printDate) {
+            medmPrintPageText(cr, dateBuf, imgX, baseline, 10.0, 0);
+        }
+        if(title && *title) {
+            medmPrintPageText(cr, title, imgX + imgW / 2.0, baseline,
+                              10.0, 1);
+        }
+        if(printTime) {
+            medmPrintPageText(cr, timeBuf, imgX + imgW, baseline, 10.0, 2);
+        }
+    }
+}
+
+static Boolean medmRenderDisplayDocument(DisplayInfo *di,
+                                         const char *filename,
+                                         Boolean pdf)
+{
+    char *lower = g_ascii_strdown(filename, -1);
+    Boolean eps = (lower && g_str_has_suffix(lower, ".eps")) ? True : False;
+    double pageW, pageH;
+    char title[PRINT_BUF_SIZE];
+    cairo_surface_t *surface;
+    cairo_t *cr;
+    cairo_status_t status;
+
+    g_free(lower);
+    medmPrintGetTitle(di, title, sizeof(title));
+    medmPrintPaperSize(&pageW, &pageH);
+
+    if(pdf) {
+        surface = cairo_pdf_surface_create(filename, pageW, pageH);
+    } else {
+        surface = cairo_ps_surface_create(filename, pageW, pageH);
+        if(eps) cairo_ps_surface_set_eps(surface, TRUE);
+    }
+    if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        medmPrintFormatError(di, "Cannot create output file \"%s\": %s",
+            filename, cairo_status_to_string(cairo_surface_status(surface)));
+        cairo_surface_destroy(surface);
+        return False;
+    }
+    if(!pdf) {
+        cairo_surface_set_fallback_resolution(surface, 300.0, 300.0);
+    } else {
+        cairo_pdf_surface_set_metadata(surface, CAIRO_PDF_METADATA_TITLE,
+            title[0] ? title : filename);
+        cairo_pdf_surface_set_metadata(surface, CAIRO_PDF_METADATA_CREATOR,
+            "MEDM (GTK4)");
+    }
+
+    cr = cairo_create(surface);
+    if(cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+        medmPrintFormatError(di, "Cannot initialize Cairo context for \"%s\"",
+                             filename);
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        return False;
+    }
+
+    medmPrintDrawPageContent(di, cr, pageW, pageH, title, 36.0);
+    cairo_show_page(cr);
+    cairo_destroy(cr);
+    cairo_surface_finish(surface);
+    status = cairo_surface_status(surface);
+    cairo_surface_destroy(surface);
+    if(status != CAIRO_STATUS_SUCCESS) {
+        medmPrintFormatError(di, "Cannot write output file \"%s\": %s",
+                             filename, cairo_status_to_string(status));
+        return False;
+    }
+    return True;
+}
+
+Boolean medmExportDisplay(DisplayInfo *di, const char *filename)
+{
+    char *lower;
+    Boolean ok;
+
+    if(!di || !filename || !*filename) {
+        medmPrintFormatError(di, "No output file name specified");
+        return False;
+    }
+    lower = g_ascii_strdown(filename, -1);
+    if(lower && g_str_has_suffix(lower, ".png")) {
+        ok = medmRenderDisplayPng(di, filename);
+    } else if(lower && g_str_has_suffix(lower, ".pdf")) {
+        ok = medmRenderDisplayDocument(di, filename, True);
+    } else if(lower && (g_str_has_suffix(lower, ".ps") ||
+                        g_str_has_suffix(lower, ".eps"))) {
+        ok = medmRenderDisplayDocument(di, filename, False);
+    } else {
+        /* PostScript remains the default print format. */
+        ok = medmRenderDisplayDocument(di, filename, False);
+    }
+    g_free(lower);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Printing (GtkPrintOperation)                                       */
+/* ------------------------------------------------------------------ */
+static GtkPrintSettings *medmPrintGtkSettings = NULL;
+static GtkPageSetup *medmPrintGtkPageSetup = NULL;
+
+static GtkWidget *medmPrintCreateOptionsWidget(GtkPrintOperation *operation,
+                                               gpointer user_data);
+static void medmPrintApplyOptionsWidget(GtkPrintOperation *operation,
+                                        GtkWidget *widget,
+                                        gpointer user_data);
+
+static GtkPageSetup *medmPrintCreatePageSetup(void)
+{
+    GtkPageSetup *setup;
+    GtkPaperSize *paper = NULL;
+    const char *paperName = "na_letter";
+
+    switch(printSize) {
+    case PRINT_B:  paperName = "na_ledger"; break;
+    case PRINT_A3: paperName = "iso_a3"; break;
+    case PRINT_A4: paperName = "iso_a4"; break;
+    case PRINT_A:
+    default:       paperName = "na_letter"; break;
+    }
+    setup = gtk_page_setup_new();
+    if(!setup) return NULL;
+    paper = gtk_paper_size_new(paperName);
+    if(!paper) paper = gtk_paper_size_new("na_letter");
+    if(paper) {
+        gtk_page_setup_set_paper_size_and_default_margins(setup, paper);
+        gtk_paper_size_free(paper);
+    }
+    gtk_page_setup_set_orientation(setup,
+        (printOrientation == PRINT_LANDSCAPE) ?
+        GTK_PAGE_ORIENTATION_LANDSCAPE : GTK_PAGE_ORIENTATION_PORTRAIT);
+    return setup;
+}
+
+static void medmPrintGtkDrawPage(GtkPrintOperation *operation,
+                                 GtkPrintContext *context, int pageNr,
+                                 gpointer user_data)
+{
+    DisplayInfo *di = (DisplayInfo *)user_data;
+    cairo_t *cr;
+    double pageW, pageH;
+    char title[PRINT_BUF_SIZE];
+
+    UNREFERENCED(operation);
+    UNREFERENCED(pageNr);
+    if(!di || !context) return;
+    cr = gtk_print_context_get_cairo_context(context);
+    if(!cr) return;
+    {
+        GtkPageSetup *setup = gtk_print_context_get_page_setup(context);
+        if(setup) {
+            if(medmPrintGtkPageSetup) g_object_unref(medmPrintGtkPageSetup);
+            medmPrintGtkPageSetup = g_object_ref(setup);
+        }
+    }
+    medmPrintGetTitle(di, title, sizeof(title));
+    pageW = gtk_print_context_get_width(context);
+    pageH = gtk_print_context_get_height(context);
+    medmPrintDrawPageContent(di, cr, pageW, pageH, title, 0.0);
+}
+
+Boolean medmPrintDisplay(DisplayInfo *di)
+{
+    GtkPrintOperation *op;
+    GtkPrintSettings *settings;
+    GtkPageSetup *pageSetup;
+    GtkWindow *parent = NULL;
+    GtkPrintOperationResult res;
+    GError *error = NULL;
+    char title[PRINT_BUF_SIZE];
+    char jobName[PRINT_BUF_SIZE];
+    Boolean ok = False;
+
+    if(!di) return False;
+    medmPrintGetTitle(di, title, sizeof(title));
+    if(title[0]) {
+        g_strlcpy(jobName, title, sizeof(jobName));
+    } else if(di->dlFile && di->dlFile->name[0]) {
+        char *base = shortName(di->dlFile->name);
+        g_strlcpy(jobName, (base && *base) ? base : "MEDM Display",
+                  sizeof(jobName));
+    } else {
+        g_strlcpy(jobName, "MEDM Display", sizeof(jobName));
+    }
+
+    settings = medmPrintGtkSettings ?
+        g_object_ref(medmPrintGtkSettings) : gtk_print_settings_new();
+    pageSetup = medmPrintGtkPageSetup ?
+        g_object_ref(medmPrintGtkPageSetup) : medmPrintCreatePageSetup();
+    op = gtk_print_operation_new();
+    if(!op) {
+        if(settings) g_object_unref(settings);
+        if(pageSetup) g_object_unref(pageSetup);
+        return False;
+    }
+    gtk_print_operation_set_job_name(op, jobName);
+    gtk_print_operation_set_n_pages(op, 1);
+    gtk_print_operation_set_unit(op, GTK_UNIT_POINTS);
+    gtk_print_operation_set_use_full_page(op, FALSE);
+    gtk_print_operation_set_embed_page_setup(op, TRUE);
+    gtk_print_operation_set_allow_async(op, FALSE);
+    gtk_print_operation_set_custom_tab_label(op, "MEDM");
+    g_signal_connect(op, "create-custom-widget",
+                     G_CALLBACK(medmPrintCreateOptionsWidget), NULL);
+    g_signal_connect(op, "custom-widget-apply",
+                     G_CALLBACK(medmPrintApplyOptionsWidget), NULL);
+    if(settings) gtk_print_operation_set_print_settings(op, settings);
+    if(pageSetup) gtk_print_operation_set_default_page_setup(op, pageSetup);
+    g_signal_connect(op, "draw-page", G_CALLBACK(medmPrintGtkDrawPage), di);
+    if(di->shell && GTK_IS_WINDOW(di->shell)) {
+        parent = GTK_WINDOW(di->shell);
+    }
+
+    res = gtk_print_operation_run(op,
+        GTK_PRINT_OPERATION_ACTION_PRINT_DIALOG, parent, &error);
+    if(res == GTK_PRINT_OPERATION_RESULT_ERROR) {
+        medmPrintFormatError(di, "Printing failed: %s",
+            error ? error->message : "unknown error");
+        if(error) g_error_free(error);
+    } else if(res == GTK_PRINT_OPERATION_RESULT_APPLY) {
+        GtkPrintSettings *cur = gtk_print_operation_get_print_settings(op);
+        if(cur) {
+            if(medmPrintGtkSettings) g_object_unref(medmPrintGtkSettings);
+            medmPrintGtkSettings = g_object_ref(cur);
+        }
+        ok = True;
+    }
+    g_object_unref(op);
+    if(settings) g_object_unref(settings);
+    if(pageSetup) g_object_unref(pageSetup);
+    return ok;
+}
 
 void popupPrintSetup(void)
 {
-  /* Create the dialog box if it has not been created */
-    if(!printSetupS) {
-	createPrintSetupDlg();
-	if(!printSetupS) {
-	    medmPostMsg(1,"popupPrintSetup: Cannot create PV Limits dialog box\n");
-	    return;
-	}
-    }
-    updatePrintSetupDlg();
-
-  /* Pop it up */
-    XtSetSensitive(printSetupS, True);
-    XtPopup(printSetupS, XtGrabNone);
+    medmPrintDisplay(currentDisplayInfo);
 }
 
-void createPrintSetupDlg(void)
+/* ------------------------------------------------------------------ */
+/* MEDM print options tab inside the GTK print dialog                 */
+/* ------------------------------------------------------------------ */
+static const char *printTitleChoices[] = {
+    "None", "Short Display Name", "Long Display Name", "Specified Title", NULL
+};
+
+typedef struct {
+    GtkWidget *titleOptionDrop;
+    GtkWidget *titleEntry;
+    GtkWidget *widthEntry;
+    GtkWidget *heightEntry;
+    GtkWidget *dateCheck;
+    GtkWidget *timeCheck;
+} MedmPrintOptionsUi;
+
+static GtkWidget *medmPrintAddRow(GtkWidget *grid, int row,
+                                  const char *labelText)
 {
-    Widget w, wparent;
-    Widget pane, control;
-    Widget actionArea, containerRC0, containerRC1;
-    Widget okButton, helpButton, cancelButton, printButton;
-    XmString label, opt1, opt2, opt3, opt4;
-    char string[80];
-
-    if(printSetupS != NULL) return;
-
-    if(mainShell == NULL) return;
-
-    printSetupS = XtVaCreatePopupShell("printSetupS",
-      topLevelShellWidgetClass, mainShell,
-      XmNtitle, "Print Setup",
-      XmNdeleteResponse, XmDO_NOTHING,
-#if OMIT_RESIZE_HANDLES
-      XmNmwmDecorations,MWM_DECOR_ALL|MWM_DECOR_RESIZEH,
-    /* KE: The following is necessary for Exceed, which turns off the
-       resize function with the handles.  It should not be necessary */
-      XmNmwmFunctions, MWM_FUNC_ALL,
-#endif
-      NULL);
-    XmAddWMProtocolCallback(printSetupS,WM_DELETE_WINDOW,
-      wmCloseCallback,(XtPointer)OTHER_SHELL);
-
-  /* Paned window for everything */
-    pane = XtVaCreateWidget("panel",
-      xmPanedWindowWidgetClass, printSetupS,
-      XmNsashWidth, 1,
-      XmNsashHeight, 1,
-      NULL);
-
-  /* Vertical row column to hold controls */
-    control = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, pane,
-      XmNorientation, XmVERTICAL,
-      NULL);
-
-  /* Print command */
-    wparent = control;
-    w = XtVaCreateManagedWidget("Print Command:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNvalue, printCommand,
-      XmNmaxLength, PRINT_BUF_SIZE-1,
-      XmNcolumns, 40,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_CMD_FIELD);
-    printSetupCommandTF = w;
-
-  /* Orientation */
-    wparent = control;
-    label = XmStringCreateLocalized("Orientation:");
-    opt1 = XmStringCreateLocalized(printerOrientationTable[PRINT_PORTRAIT]);
-    opt2 = XmStringCreateLocalized(printerOrientationTable[PRINT_LANDSCAPE]);
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', printOrientation, printSetupDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmNuserData, PRINT_SETUP_ORIENT_BTN,
-      NULL);
-    XtManageChild(w);
-    printSetupOrientationMenu = w;
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-
-  /* Size */
-    wparent = control;
-    label = XmStringCreateLocalized("Paper Size:");
-    opt1 = XmStringCreateLocalized(printerSizeTable[PRINT_A]);
-    opt2 = XmStringCreateLocalized(printerSizeTable[PRINT_B]);
-    opt3 = XmStringCreateLocalized(printerSizeTable[PRINT_A3]);
-    opt4 = XmStringCreateLocalized(printerSizeTable[PRINT_A4]);
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', printOrientation, printSetupDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt3, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt4, '\0', NULL, NULL,
-      XmNuserData, PRINT_SETUP_SIZE_BTN,
-      NULL);
-    XtManageChild(w);
-    printSetupSizeMenu = w;
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-    XmStringFree(opt3);
-    XmStringFree(opt4);
-
-  /* Title */
-    wparent = control;
-    label = XmStringCreateLocalized("Title Option:");
-    opt1 = XmStringCreateLocalized(printerTitleTable[PRINT_TITLE_NONE]);
-    opt2 = XmStringCreateLocalized(printerTitleTable[PRINT_TITLE_SHORT_NAME]);
-    opt3 = XmStringCreateLocalized(printerTitleTable[PRINT_TITLE_LONG_NAME]);
-    opt4 = XmStringCreateLocalized(printerTitleTable[PRINT_TITLE_SPECIFIED]);
-    w = XmVaCreateSimpleOptionMenu(wparent, "optionMenu",
-      label, '\0', printOrientation, printSetupDialogCallback,
-      XmVaPUSHBUTTON, opt1, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt2, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt3, '\0', NULL, NULL,
-      XmVaPUSHBUTTON, opt4, '\0', NULL, NULL,
-      XmNuserData, PRINT_SETUP_TITLE_BTN,
-      NULL);
-    XtManageChild(w);
-    printSetupTitleMenu = w;
-    XmStringFree(label);
-    XmStringFree(opt1);
-    XmStringFree(opt2);
-    XmStringFree(opt3);
-    XmStringFree(opt4);
-
-  /* Row column to hold height and width */
-    wparent = control;
-    containerRC0 = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      NULL);
-
-  /* Width */
-    wparent = containerRC0;
-    w = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      NULL);
-    wparent = w;
-
-    w = XtVaCreateManagedWidget("Width:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    sprintf(string, "%.2f", printWidth);
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNvalue, string,
-      XmNmaxLength, 15,
-      XmNcolumns, 15,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_WIDTH_FIELD);
-    XtAddCallback(w, XmNmodifyVerifyCallback,
-      textFieldFloatVerifyCallback,(XtPointer)NULL);
-    printSetupWidthTF = w;
-
-  /* Height */
-    wparent = containerRC0;
-    w = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      NULL);
-    wparent = w;
-
-    w = XtVaCreateManagedWidget("Height:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    sprintf(string, "%.2f", printHeight);
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNvalue, string,
-      XmNmaxLength, 15,
-      XmNcolumns, 15,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_HEIGHT_FIELD);
-    XtAddCallback(w, XmNmodifyVerifyCallback,
-      textFieldFloatVerifyCallback,(XtPointer)NULL);
-    printSetupHeightTF = w;
-
-  /* Row column to hold toggle buttons */
-    wparent = control;
-    containerRC1 = XtVaCreateManagedWidget("rowCol",
-      xmRowColumnWidgetClass, wparent,
-      XmNorientation, XmHORIZONTAL,
-      NULL);
-
-  /* Print date */
-    wparent = containerRC1;
-    label = XmStringCreateLocalized(
-      "Print Date");
-    w = XtVaCreateManagedWidget("toggleButton",
-      xmToggleButtonWidgetClass, wparent,
-      XmNlabelString, label,
-      XmNset, (Boolean)printDate,
-      NULL);
-    XmStringFree(label);
-    XtAddCallback(w, XmNvalueChangedCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_DATE_BTN);
-    printSetupPrintDateTB = w;
-
-  /* Print time */
-    wparent = containerRC1;
-    label = XmStringCreateLocalized(
-      "Print Time");
-    w =  XtVaCreateManagedWidget("toggleButton",
-      xmToggleButtonWidgetClass, wparent,
-      XmNlabelString, label,
-      XmNset, (Boolean)printTime,
-      NULL);
-    XmStringFree(label);
-    XtAddCallback(w, XmNvalueChangedCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_TIME_BTN);
-    printSetupPrintTimeTB = w;
-
-  /* Print to file */
-    wparent = containerRC1;
-    label = XmStringCreateLocalized(
-      "Print to File");
-    w =  XtVaCreateManagedWidget("toggleButton",
-      xmToggleButtonWidgetClass, wparent,
-      XmNlabelString, label,
-      XmNset, (Boolean)printToFile,
-      NULL);
-    XmStringFree(label);
-    XtAddCallback(w, XmNvalueChangedCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_TOFILE_BTN);
-    printSetupPrintToFileTB = w;
-
-  /* Title string */
-    wparent = control;
-    w = XtVaCreateManagedWidget("Title:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNvalue, printTitleString,
-      XmNmaxLength, PRINT_BUF_SIZE-1,
-      XmNcolumns, 40,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_TITLE_FIELD);
-    printSetupTitleTF = w;
-
-  /* File name */
-    wparent = control;
-    w = XtVaCreateManagedWidget("File Name:",
-      xmLabelWidgetClass, wparent,
-      NULL);
-
-    w = XtVaCreateManagedWidget("textField",
-      xmTextFieldWidgetClass, wparent,
-      XmNvalue, printFile,
-      XmNmaxLength, PRINT_BUF_SIZE-1,
-      XmNcolumns, 40,
-      NULL);
-    XtAddCallback(w, XmNactivateCallback, printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_FILENAME_FIELD);
-    printSetupFileTF = w;
-
-  /* Action area */
-    actionArea = XtVaCreateWidget("actionArea",
-      xmFormWidgetClass, pane,
-      XmNshadowThickness, 0,
-      XmNfractionBase, 9,
-      XmNskipAdjust, True,
-      NULL);
-
-    okButton = XtVaCreateManagedWidget("Apply",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     1,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    2,
-#if 0
-      XmNshowAsDefault,    True,
-      XmNdefaultButtonShadowThickness, 1,
-#endif
-      NULL);
-    XtAddCallback(okButton,XmNactivateCallback,printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_OK_BTN);
-
-    cancelButton = XtVaCreateManagedWidget("Cancel",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     3,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    4,
-      NULL);
-    XtAddCallback(cancelButton,XmNactivateCallback,printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_CANCEL_BTN);
-
-    printButton = XtVaCreateManagedWidget("Print",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     5,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    6,
-      NULL);
-    XtAddCallback(printButton,XmNactivateCallback,printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_PRINT_BTN);
-
-    helpButton = XtVaCreateManagedWidget("Help",
-      xmPushButtonWidgetClass, actionArea,
-      XmNtopAttachment,    XmATTACH_FORM,
-      XmNbottomAttachment, XmATTACH_FORM,
-      XmNleftAttachment,   XmATTACH_POSITION,
-      XmNleftPosition,     7,
-      XmNrightAttachment,  XmATTACH_POSITION,
-      XmNrightPosition,    8,
-      NULL);
-    XtAddCallback(helpButton,XmNactivateCallback,printSetupDialogCallback,
-      (XtPointer)PRINT_SETUP_HELP_BTN);
-
-    XtManageChild(actionArea);
-    XtManageChild(pane);
-
-    printSetupModified=FALSE;
+    GtkWidget *label = gtk_label_new(labelText);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
+    return label;
 }
 
-static void updatePrintSetupDlg()
+static double medmPrintParseDimension(GtkWidget *entry)
 {
-    char string[80];
-    Widget menuWidget;
-    WidgetList children;
-    Cardinal numChildren;
+    const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+    char *end = NULL;
+    double val = g_ascii_strtod(text ? text : "", &end);
 
-  /* Command */
-    XmTextFieldSetString(printSetupCommandTF,printCommand);
-    XmTextFieldSetCursorPosition(printSetupCommandTF, 0);
-
-  /* Orientation */
-    XtVaGetValues(printSetupOrientationMenu,
-      XmNsubMenuId,&menuWidget,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    switch(printOrientation) {
-    case PRINT_PORTRAIT:
-	XtVaSetValues(printSetupOrientationMenu,
-	  XmNmenuHistory, children[PRINT_PORTRAIT],
-	  NULL);
-	break;
-    case PRINT_LANDSCAPE:
-	XtVaSetValues(printSetupOrientationMenu,
-	  XmNmenuHistory, children[PRINT_LANDSCAPE],
-	  NULL);
-	break;
-    default:
-	XtVaSetValues(printSetupOrientationMenu,
-	  XmNmenuHistory, children[PRINT_PORTRAIT],
-	  NULL);
-	break;
-    }
-
-  /* Size */
-    XtVaGetValues(printSetupSizeMenu,
-      XmNsubMenuId,&menuWidget,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    switch(printSize) {
-    case PRINT_A:
-	XtVaSetValues(printSetupSizeMenu,
-	  XmNmenuHistory, children[PRINT_A],
-	  NULL);
-	break;
-    case PRINT_B:
-	XtVaSetValues(printSetupSizeMenu,
-	  XmNmenuHistory, children[PRINT_B],
-	  NULL);
-	break;
-    case PRINT_A3:
-	XtVaSetValues(printSetupSizeMenu,
-	  XmNmenuHistory, children[PRINT_A3],
-	  NULL);
-	break;
-    case PRINT_A4:
-	XtVaSetValues(printSetupSizeMenu,
-	  XmNmenuHistory, children[PRINT_A4],
-	  NULL);
-	break;
-    default:
-	XtVaSetValues(printSetupSizeMenu,
-	  XmNmenuHistory, children[PRINT_A],
-	  NULL);
-	break;
-    }
-
-  /* Title */
-    XtVaGetValues(printSetupTitleMenu,
-      XmNsubMenuId,&menuWidget,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    switch(printTitle) {
-    case PRINT_TITLE_NONE:
-	XtVaSetValues(printSetupTitleMenu,
-	  XmNmenuHistory, children[PRINT_TITLE_NONE],
-	  NULL);
-	break;
-    case PRINT_TITLE_SHORT_NAME:
-	XtVaSetValues(printSetupTitleMenu,
-	  XmNmenuHistory, children[PRINT_TITLE_SHORT_NAME],
-	  NULL);
-	break;
-    case PRINT_TITLE_LONG_NAME:
-	XtVaSetValues(printSetupTitleMenu,
-	  XmNmenuHistory, children[PRINT_TITLE_LONG_NAME],
-	  NULL);
-	break;
-    case PRINT_TITLE_SPECIFIED:
-	XtVaSetValues(printSetupTitleMenu,
-	  XmNmenuHistory, children[PRINT_TITLE_SPECIFIED],
-	  NULL);
-	break;
-    default:
-	XtVaSetValues(printSetupTitleMenu,
-	  XmNmenuHistory, children[PRINT_TITLE_LONG_NAME],
-	  NULL);
-	break;
-    }
-
-  /* Width */
-    sprintf(string, "%.2f", printWidth);
-    XmTextFieldSetString(printSetupWidthTF, string);
-    XmTextFieldSetCursorPosition(printSetupWidthTF, 0);
-
-  /* Height */
-    sprintf(string, "%.2f", printHeight);
-    XmTextFieldSetString(printSetupHeightTF, string);
-    XmTextFieldSetCursorPosition(printSetupHeightTF, 0);
-
-  /* Title string */
-    XmTextFieldSetString(printSetupFileTF, printTitleString);
-    XmTextFieldSetCursorPosition(printSetupTitleTF, 0);
-
-  /* Filename */
-    XmTextFieldSetString(printSetupFileTF, printFile);
-    XmTextFieldSetCursorPosition(printSetupFileTF, 0);
-
-  /* To file */
-    XmToggleButtonSetState(printSetupPrintToFileTB,(Boolean)printToFile,False);
-
-  /* Date */
-    XmToggleButtonSetState(printSetupPrintDateTB,(Boolean)printDate,False);
-
-  /* Time */
-    XmToggleButtonSetState(printSetupPrintTimeTB,(Boolean)printTime,False);
-
-    printSetupModified = FALSE;
+    if(!text || end == text || val < 0.0 || !isfinite(val)) val = 0.0;
+    return val;
 }
 
-static void updatePrintSetupFromDialog()
+static void medmPrintTitleOptionChanged(GtkDropDown *drop,
+                                        GParamSpec *pspec,
+                                        gpointer user_data)
 {
-    Widget menuWidget;
-    Widget menuHistory;
-    WidgetList children;
-    Cardinal numChildren;
-    double fval;
-    char *string;
+    GtkWidget *titleEntry = GTK_WIDGET(user_data);
+    guint sel;
 
-  /* Command */
-    string = XmTextFieldGetString(printSetupCommandTF);
-    sprintf(printCommand, "%s", string);
-    XtFree(string);
-    XmTextFieldSetCursorPosition(printSetupCommandTF, 0);
-
-  /* Orientation */
-    XtVaGetValues(printSetupOrientationMenu,
-      XmNsubMenuId,&menuWidget,
-      XmNmenuHistory,&menuHistory,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    if(menuHistory == children[PRINT_PORTRAIT]) {
-	printOrientation = PRINT_PORTRAIT;
-    } else if(menuHistory == children[PRINT_LANDSCAPE]) {
-	printOrientation = PRINT_LANDSCAPE;
-    } else {
-	printOrientation = PRINT_PORTRAIT;
-    }
-
-  /* Size */
-    XtVaGetValues(printSetupSizeMenu,
-      XmNsubMenuId,&menuWidget,
-      XmNmenuHistory,&menuHistory,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    if(menuHistory == children[PRINT_A]) {
-	printSize = PRINT_A;
-    } else if(menuHistory == children[PRINT_B]) {
-	printSize = PRINT_B;
-    } else if(menuHistory == children[PRINT_A3]) {
-	printSize = PRINT_A3;
-    } else if(menuHistory == children[PRINT_A4]) {
-	printSize = PRINT_A4;
-    } else {
-	printSize = PRINT_A;
-    }
-
-  /* Title */
-    XtVaGetValues(printSetupTitleMenu,
-      XmNsubMenuId,&menuWidget,
-      XmNmenuHistory,&menuHistory,
-      NULL);
-    XtVaGetValues(menuWidget,
-      XmNchildren,&children,
-      XmNnumChildren,&numChildren,
-      NULL);
-    if(menuHistory == children[PRINT_TITLE_NONE]) {
-	printTitle = PRINT_TITLE_NONE;
-    } else if(menuHistory == children[PRINT_TITLE_SHORT_NAME]) {
-	printTitle = PRINT_TITLE_SHORT_NAME;
-    } else if(menuHistory == children[PRINT_TITLE_LONG_NAME]) {
-	printTitle = PRINT_TITLE_LONG_NAME;
-    } else if(menuHistory == children[PRINT_TITLE_SPECIFIED]) {
-	printTitle = PRINT_TITLE_SPECIFIED;
-    } else {
-	printTitle = PRINT_TITLE_LONG_NAME;
-    }
-
-  /* Width */
-    string = XmTextFieldGetString(printSetupWidthTF);
-    fval = atof(string);
-    XtFree(string);
-    if(fval < 0.0) {
-	fval = 0;
-	XmTextFieldSetString(printSetupWidthTF, "0.00");
-	XBell(display,50);
-    }
-    XmTextFieldSetCursorPosition(printSetupWidthTF, 0);
-    printWidth = fval;
-
-  /* Height */
-    string = XmTextFieldGetString(printSetupHeightTF);
-    fval = atof(string);
-    XtFree(string);
-    if(fval < 0.0) {
-	fval = 0;
-	XmTextFieldSetString(printSetupHeightTF, "0.00");
-	XBell(display,50);
-    }
-    XmTextFieldSetCursorPosition(printSetupHeightTF, 0);
-    printHeight = fval;
-
-  /* Title string */
-    string = XmTextFieldGetString(printSetupTitleTF);
-    sprintf(printTitleString, "%s", string);
-    XtFree(string);
-    XmTextFieldSetCursorPosition(printSetupTitleTF, 0);
-
-  /* Filename */
-    string = XmTextFieldGetString(printSetupFileTF);
-    sprintf(printFile, "%s", string);
-    XtFree(string);
-    XmTextFieldSetCursorPosition(printSetupFileTF, 0);
-
-  /* To file */
-    printToFile = XmToggleButtonGetState(printSetupPrintToFileTB)?1:0;
-
-  /* Date */
-    printDate = XmToggleButtonGetState(printSetupPrintDateTB)?1:0;
-
-  /* Time */
-    printTime = XmToggleButtonGetState(printSetupPrintTimeTB)?1:0;
+    UNREFERENCED(pspec);
+    if(!titleEntry) return;
+    sel = gtk_drop_down_get_selected(drop);
+    gtk_widget_set_sensitive(titleEntry, sel == PRINT_TITLE_SPECIFIED);
 }
 
-static void printSetupDialogCallback(Widget w, XtPointer cd, XtPointer cbs)
+static GtkWidget *medmPrintCreateOptionsWidget(GtkPrintOperation *operation,
+                                               gpointer user_data)
 {
-    int type = (intptr_t)cd;
-    uintptr_t userData;
-    //int button;
+    MedmPrintOptionsUi *ui;
+    GtkWidget *box, *grid, *checkBox;
+    char buf[64];
+    guint sel;
 
-  /* If the type is less than 4, the callback comes from an option
-   *   menu button.  Find the real type from the userData of the RC
-   *   parent of the button */
-    if(type < 4) {
-        //button=type;
-	//XtVaGetValues(XtParent(w), XmNuserData, &type, NULL);
-	XtVaGetValues(XtParent(w), XmNuserData, &userData, NULL);
-	type = (int)userData;
+    UNREFERENCED(operation);
+    UNREFERENCED(user_data);
+    ui = (MedmPrintOptionsUi *)g_new0(MedmPrintOptionsUi, 1);
+    if(!ui) return gtk_grid_new();
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 10);
+    gtk_widget_set_margin_end(box, 10);
+    gtk_widget_set_margin_top(box, 10);
+    gtk_widget_set_margin_bottom(box, 10);
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    gtk_widget_set_hexpand(grid, TRUE);
+
+    medmPrintAddRow(grid, 0, "Title Option:");
+    ui->titleOptionDrop = gtk_drop_down_new_from_strings(printTitleChoices);
+    sel = (printTitle >= 0 && printTitle < 4) ? (guint)printTitle : 0;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(ui->titleOptionDrop), sel);
+    gtk_grid_attach(GTK_GRID(grid), ui->titleOptionDrop, 1, 0, 1, 1);
+
+    medmPrintAddRow(grid, 1, "Title:");
+    ui->titleEntry = gtk_entry_new();
+    gtk_widget_set_hexpand(ui->titleEntry, TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(ui->titleEntry), printTitleString);
+    gtk_widget_set_sensitive(ui->titleEntry, sel == PRINT_TITLE_SPECIFIED);
+    gtk_grid_attach(GTK_GRID(grid), ui->titleEntry, 1, 1, 1, 1);
+    g_signal_connect(ui->titleOptionDrop, "notify::selected",
+                     G_CALLBACK(medmPrintTitleOptionChanged), ui->titleEntry);
+
+    medmPrintAddRow(grid, 2, "Width (in):");
+    ui->widthEntry = gtk_entry_new();
+    gtk_editable_set_width_chars(GTK_EDITABLE(ui->widthEntry), 12);
+    snprintf(buf, sizeof(buf), "%.2f", printWidth);
+    gtk_editable_set_text(GTK_EDITABLE(ui->widthEntry), buf);
+    gtk_grid_attach(GTK_GRID(grid), ui->widthEntry, 1, 2, 1, 1);
+
+    medmPrintAddRow(grid, 3, "Height (in):");
+    ui->heightEntry = gtk_entry_new();
+    gtk_editable_set_width_chars(GTK_EDITABLE(ui->heightEntry), 12);
+    snprintf(buf, sizeof(buf), "%.2f", printHeight);
+    gtk_editable_set_text(GTK_EDITABLE(ui->heightEntry), buf);
+    gtk_grid_attach(GTK_GRID(grid), ui->heightEntry, 1, 3, 1, 1);
+
+    checkBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    ui->dateCheck = gtk_check_button_new_with_label("Print Date");
+    ui->timeCheck = gtk_check_button_new_with_label("Print Time");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->dateCheck),
+                                printDate ? TRUE : FALSE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(ui->timeCheck),
+                                printTime ? TRUE : FALSE);
+    gtk_box_append(GTK_BOX(checkBox), ui->dateCheck);
+    gtk_box_append(GTK_BOX(checkBox), ui->timeCheck);
+    gtk_grid_attach(GTK_GRID(grid), checkBox, 0, 4, 2, 1);
+
+    gtk_box_append(GTK_BOX(box), grid);
+    g_object_set_data_full(G_OBJECT(box), "medm-print-options", ui, g_free);
+    return box;
+}
+
+static void medmPrintApplyOptionsWidget(GtkPrintOperation *operation,
+                                        GtkWidget *widget,
+                                        gpointer user_data)
+{
+    MedmPrintOptionsUi *ui;
+    const char *text;
+    guint sel;
+
+    UNREFERENCED(operation);
+    UNREFERENCED(user_data);
+    if(!widget) return;
+    ui = (MedmPrintOptionsUi *)g_object_get_data(G_OBJECT(widget),
+                                                 "medm-print-options");
+    if(!ui) return;
+    sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->titleOptionDrop));
+    printTitle = (sel < 4) ? (int)sel : PRINT_TITLE_SHORT_NAME;
+    text = gtk_editable_get_text(GTK_EDITABLE(ui->titleEntry));
+    g_strlcpy(printTitleString, text ? text : "", PRINT_BUF_SIZE);
+    printWidth = medmPrintParseDimension(ui->widthEntry);
+    printHeight = medmPrintParseDimension(ui->heightEntry);
+    printDate = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->dateCheck));
+    printTime = gtk_check_button_get_active(GTK_CHECK_BUTTON(ui->timeCheck));
+}
+
+/* ------------------------------------------------------------------ */
+/* PNG export file chooser                                            */
+/* ------------------------------------------------------------------ */
+static void medmExportPngResponse(GObject *source, GAsyncResult *result,
+                                  gpointer user_data)
+{
+    DisplayInfo *di = (DisplayInfo *)user_data;
+    GFile *file;
+    char *path = NULL;
+    GError *error = NULL;
+
+    file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    if(file) {
+        path = g_file_get_path(file);
+        g_object_unref(file);
+        if(path) {
+            char *lower = g_ascii_strdown(path, -1);
+            if(!lower || !g_str_has_suffix(lower, ".png")) {
+                char *withExt = g_strconcat(path, ".png", NULL);
+                g_free(path);
+                path = withExt;
+            }
+            g_free(lower);
+            if(medmExportDisplay(di, path)) {
+                medmPrintf(0, "\nmedmExportDisplayPngDialog: Output sent to: %s\n",
+                           path);
+            }
+            g_free(path);
+        }
+    } else if(error) {
+        if(!g_error_matches(error, GTK_DIALOG_ERROR,
+                            GTK_DIALOG_ERROR_CANCELLED)) {
+            medmPostMsg(1, "medmExportDisplayPngDialog: %s\n", error->message);
+        }
+        g_error_free(error);
     }
+}
 
-    switch(type) {
-    case PRINT_SETUP_OK_BTN:
-	updatePrintSetupFromDialog();
-	updatePrintSetupDlg();
-	break;
-    case PRINT_SETUP_CANCEL_BTN:
-	XtPopdown(printSetupS);
-	break;
-    case PRINT_SETUP_PRINT_BTN:
-      /* Check if it has been updated */
-	if(printSetupModified && currentDisplayInfo) {
-	    int cancel=0;
+void medmExportDisplayPngDialog(DisplayInfo *di)
+{
+    GtkFileDialog *dialog;
+    GtkWindow *parent = NULL;
+    char *initialName = NULL;
 
-	    dmSetAndPopupQuestionDialog(currentDisplayInfo,
-	      "Apply your changes first?", "Yes", "No", "Cancel");
-	    switch(currentDisplayInfo->questionDialogAnswer) {
-	    case 1:
-		updatePrintSetupFromDialog();
-		updatePrintSetupDlg();
-		break;
-	    case 3:
-		cancel=1;
-		break;
-	    }
-	  /* Pop the print dialog back on top */
-	    XtPopup(printSetupS, XtGrabNone);
-	    if(cancel) break;
-	}
-      /* Call the print routine from the mainFileMenuSimpleCallback */
-	mainFileMenuSimpleCallback(NULL, (XtPointer)MAIN_FILE_PRINT_BTN, NULL);
-      /* Pop the print dialog back on top */
-	XtPopup(printSetupS, XtGrabNone);
-	break;
-    case PRINT_SETUP_HELP_BTN:
-	callBrowser(medmHelpPath,"#PrintSetupDialogBox");
-	break;
-    case PRINT_SETUP_CMD_FIELD:
-    case PRINT_SETUP_ORIENT_BTN:
-    case PRINT_SETUP_SIZE_BTN:
-    case PRINT_SETUP_WIDTH_FIELD:
-    case PRINT_SETUP_HEIGHT_FIELD:
-    case PRINT_SETUP_FILENAME_FIELD:
-    case PRINT_SETUP_TOFILE_BTN:
-    case PRINT_SETUP_TITLE_BTN:
-    case PRINT_SETUP_DATE_BTN:
-    case PRINT_SETUP_TIME_BTN:
-	printSetupModified=TRUE;
-	break;
+    if(!di) return;
+    dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Export MEDM Display as PNG");
+    if(di->dlFile && di->dlFile->name[0]) {
+        const char *base = strrchr(di->dlFile->name, MEDM_DIR_DELIMITER_CHAR);
+        base = base ? base + 1 : di->dlFile->name;
+        initialName = g_strdup(base);
+        {
+            char *dot = strrchr(initialName, '.');
+            if(dot) *dot = '\0';
+        }
+        {
+            char *pngName = g_strconcat(initialName, ".png", NULL);
+            g_free(initialName);
+            initialName = pngName;
+        }
+        gtk_file_dialog_set_initial_name(dialog, initialName);
+        g_free(initialName);
     }
+    if(di->shell && GTK_IS_WINDOW(di->shell)) {
+        parent = GTK_WINDOW(di->shell);
+    }
+    gtk_file_dialog_save(dialog, parent, NULL, medmExportPngResponse, di);
+    g_object_unref(dialog);
 }

@@ -6,37 +6,21 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
+/*
+ * GTK4/Cairo implementations of MEDM Bar, Indicator (scale monitor) and
+ * Meter objects.  Geometry and value scaling follow the original Xc Motif
+ * widgets (xc/BarGraph.c, Indicator.c, Meter.c).
+ */
 
 #include "medm.h"
+#include "cvtFast.h"
 
-typedef struct _MedmBar {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
-    Record           *record;
-} MedmBar;
-
-/* Function Prototypes */
-
-/* KE: Note that the following functions are really defined in xc/BarGraph.c as:
- * e.g. void XcBGUpdateBarForeground(ByteWidget w, unsigned long pixel);
- * but this is how they are being used and what avoids warnings.
- */
-void XcBGUpdateBarForeground(Widget w, unsigned long pixel);
-void XcBGUpdateValue(Widget w, XcVType *value);
-
-static void barDraw(XtPointer cd);
-static void barUpdateValueCb(XtPointer cd);
-static void barUpdateGraphicalInfoCb(XtPointer cd);
-static void barDestroyCb(XtPointer cd);
-static void barGetRecord(XtPointer, Record **, int *);
+/* ------------------------------------------------------------------ */
+/* Bar                                                                */
+/* ------------------------------------------------------------------ */
+static void barDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                           cairo_t *cr);
+static void barDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
 static void barInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void barSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void barSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
@@ -45,7 +29,7 @@ static void barGetValues(ResourceBundle *pRCB, DlElement *p);
 
 static DlDispatchTable barDlDispatchTable = {
     createDlBar,
-    NULL,
+    barDestroy,
     executeDlBar,
     hideDlBar,
     writeDlBar,
@@ -58,360 +42,301 @@ static DlDispatchTable barDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    monitorCleanup,
+    barDrawElement
+};
 
 void executeDlBar(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    MedmBar *pb = NULL;
-    Arg args[34];
-    int n;
-    int usedHeight, usedCharWidth, bestSize, preferredHeight;
-    Widget localWidget;
     DlBar *dlBar = dlElement->structure.bar;
-
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
-
-    if(!dlElement->widget) {
-	if(displayInfo->traversalMode == DL_EXECUTE) {
-	    if(dlElement->data) {
-		pb = (MedmBar *)dlElement->data;
-	    } else {
-		pb = (MedmBar *)malloc(sizeof(MedmBar));
-		dlElement->data = (void *)pb;
-		if(pb == NULL) {
-		    medmPrintf(1,"\nexecuteDlBar: Memory allocation error\n");
-		    return;
-		}
-	      /* Pre-initialize */
-		pb->updateTask = NULL;
-		pb->record = NULL;
-		pb->dlElement = dlElement;
-
-		pb->updateTask = updateTaskAddTask(displayInfo,
-		  &(dlBar->object),
-		  barDraw,
-		  (XtPointer)pb);
-
-		if(pb->updateTask == NULL) {
-		    medmPrintf(1,"\nexecuteDlBar: Memory allocation error\n");
-		} else {
-		    updateTaskAddDestroyCb(pb->updateTask,barDestroyCb);
-		    updateTaskAddNameCb(pb->updateTask,barGetRecord);
-		}
-		pb->record = medmAllocateRecord(dlBar->monitor.rdbk,
-		  barUpdateValueCb,
-		  barUpdateGraphicalInfoCb,
-		  (XtPointer) pb);
-		drawWhiteRectangle(pb->updateTask);
-	    }
-	}
-
-      /* Update the limits to reflect current src's */
-	updatePvLimits(&dlBar->limits);
-
-      /* From the bar structure, we've got Bar's specifics */
-	n = 0;
-	XtSetArg(args[n],XtNx,(Position)dlBar->object.x); n++;
-	XtSetArg(args[n],XtNy,(Position)dlBar->object.y); n++;
-	XtSetArg(args[n],XtNwidth,(Dimension)dlBar->object.width); n++;
-	XtSetArg(args[n],XtNheight,(Dimension)dlBar->object.height); n++;
-	XtSetArg(args[n],XcNdataType,XcFval); n++;
-      /* KE: Need to set these 3 values explicitly and not use the defaults
-       *  because the widget is an XcLval by default and the default
-       *  initializations are into XcVType.lval, possibly giving meaningless
-       *  numbers in XcVType.fval, which is what will be used for our XcFval
-       *  widget.  They still need to be set from the lval, however, because
-       *  they are XtArgVal's, which Xt typedef's as long (exc. Cray?)
-       *  See Intrinsic.h */
-	XtSetArg(args[n],XcNincrement,longFval(0.)); n++;     /* Not used */
-	XtSetArg(args[n],XcNlowerBound,longFval(dlBar->limits.lopr)); n++;
-	XtSetArg(args[n],XcNupperBound,longFval(dlBar->limits.hopr)); n++;
-	XtSetArg(args[n],XcNdecimals,(int)dlBar->limits.prec); n++;
-	switch (dlBar->label) {
-	case LABEL_NONE:
-	    XtSetArg(args[n],XcNvalueVisible,False); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case NO_DECORATIONS:
-	    XtSetArg(args[n],XcNvalueVisible,False); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    XtSetArg(args[n],XcNdecorations,False); n++;
-	    break;
-	case OUTLINE:
-	    XtSetArg(args[n],XcNvalueVisible,False); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case LIMITS:
-	    XtSetArg(args[n],XcNvalueVisible,True); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case CHANNEL:
-	    XtSetArg(args[n],XcNvalueVisible,True); n++;
-	    XtSetArg(args[n],XcNlabel,dlBar->monitor.rdbk); n++;
-	    break;
-	}
-	switch(dlBar->direction) {
-	  /* Note that this is the direction of increase */
-	case RIGHT:
-	    XtSetArg(args[n],XcNorient,XcHoriz); n++;
-	    if(dlBar->label == LABEL_NONE || dlBar->label == NO_DECORATIONS) {
-		XtSetArg(args[n],XcNscaleSegments, 0); n++;
-	    } else {
-		XtSetArg(args[n],XcNscaleSegments,
-		  (dlBar->object.width>INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	    }
-	    break;
-	case UP:
-	    XtSetArg(args[n],XcNorient,XcVert); n++;
-	    if(dlBar->label == LABEL_NONE || dlBar->label == NO_DECORATIONS) {
-		XtSetArg(args[n],XcNscaleSegments, 0); n++;
-	    } else {
-		XtSetArg(args[n],XcNscaleSegments,
-		  (dlBar->object.height>INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	    }
-	    break;
-	case LEFT:
-	    XtSetArg(args[n],XcNorient,XcHorizLeft); n++;
-	    if(dlBar->label == LABEL_NONE || dlBar->label == NO_DECORATIONS) {
-		XtSetArg(args[n],XcNscaleSegments, 0); n++;
-	    } else {
-		XtSetArg(args[n],XcNscaleSegments,
-		  (dlBar->object.width>INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	    }
-	    break;
-	case DOWN:
-	    XtSetArg(args[n],XcNorient,XcVertDown); n++;
-	    if(dlBar->label == LABEL_NONE || dlBar->label == NO_DECORATIONS) {
-		XtSetArg(args[n],XcNscaleSegments, 0); n++;
-	    } else {
-		XtSetArg(args[n],XcNscaleSegments,
-		  (dlBar->object.height>INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	    }
-	    break;
-	}
-
-	if(dlBar->fillmod == FROM_CENTER) {
-	    XtSetArg(args[n], XcNfillmod, XcCenter); n++;
-	} else {
-	    XtSetArg(args[n], XcNfillmod, XcEdge); n++;
-	}
-
-#if 1
-	preferredHeight = dlBar->object.height/INDICATOR_FONT_DIVISOR;
-#else
-      /* ACM: Suggested change */
-      /* KE: Not a good idea */
-        switch(dlBar->direction) {
-	  case LEFT:
-	  case RIGHT:
-	    preferredHeight = dlBar->object.height/INDICATOR_FONT_DIVISOR;
-	    break;
-	  case DOWN:
-	  case UP:
-	    preferredHeight = dlBar->object.width/INDICATOR_FONT_DIVISOR;
-	    break;
-	}
-#endif
-	bestSize = dmGetBestFontWithInfo(fontTable,MAX_FONTS, NULL,
-	  preferredHeight, 0, &usedHeight, &usedCharWidth, False);
-	XtSetArg(args[n],XtNfont,fontTable[bestSize]); n++;
-
-	XtSetArg(args[n],XcNbarForeground,(Pixel)
-	  displayInfo->colormap[dlBar->monitor.clr]); n++;
-	XtSetArg(args[n],XcNbarBackground,(Pixel)
-	  displayInfo->colormap[dlBar->monitor.bclr]); n++;
-	XtSetArg(args[n],XtNbackground,(Pixel)
-	  displayInfo->colormap[dlBar->monitor.bclr]); n++;
-	XtSetArg(args[n],XcNcontrolBackground,(Pixel)
-	  displayInfo->colormap[dlBar->monitor.bclr]); n++;
-
-#ifdef BAR_DOUBLE_BUFFER
-      /* Set double buffering */
-	XtSetArg(args[n], XcNdoubleBuffer, True); n++;
-#endif
-
-      /* Add the pointer to the Channel structure as userData */
-	XtSetArg(args[n],XcNuserData,(XtPointer)pb); n++;
-	localWidget = XtCreateWidget("bar",
-	  xcBarGraphWidgetClass, displayInfo->drawingArea, args, n);
-	dlElement->widget = localWidget;
-
-	if(displayInfo->traversalMode == DL_EDIT) {
-	    addCommonHandlers(localWidget, displayInfo);
-	    XtManageChild(localWidget);
-	}
-    } else {
-	DlObject *po = &(dlElement->structure.bar->object);
-	XtVaSetValues(dlElement->widget,
-#if 1
-	/* KE: This is probably not necessary, but not sure */
-	  XmNx, (Position)po->x,
-	  XmNy, (Position)po->y,
-	  XmNwidth, (Dimension)po->width,
-	  XmNheight, (Dimension)po->height,
-#endif
-	/* This is necessary for PV Limits */
-	  XcNlowerBound, longFval(dlBar->limits.lopr),
-	  XcNupperBound, longFval(dlBar->limits.hopr),
-	  XcNdecimals, (int)dlBar->limits.prec,
-	  NULL);
-    }
+    monitorExecute(displayInfo, dlElement, &dlBar->monitor, &dlBar->limits);
 }
 
 void hideDlBar(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void barUpdateValueCb(XtPointer cd) {
-    MedmBar *pb = (MedmBar *) ((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pb->updateTask);
+static void barDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    monitorDestroy(displayInfo, dlElement, sizeof(DlBar));
 }
 
-static void barDraw(XtPointer cd) {
-    MedmBar *pb = (MedmBar *) cd;
-    Record *pr = pb->record;
-    DlElement *dlElement = pb->dlElement;
-    Widget widget = dlElement->widget;
+/* Exact Xc BarGraph Resize/Redisplay/Draw_display port. */
+static void barDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                           cairo_t *cr)
+{
     DlBar *dlBar = dlElement->structure.bar;
-    XcVType val;
+    MedmMonitor *mm = (MedmMonitor *)dlElement->data;
+    DlObject *obj = &dlBar->object;
+    double value = 0.0;
+    Pixel fg, bg, featureFg;
+    Boolean decorations, valueVisible, isVert, reversed;
+    int W = (int)obj->width, H = (int)obj->height;
+    int faceX, faceY, faceW, faceH;
+    char upper[64], lower[64], valStr[64];
+    int fontIdx, ascent, descent, fontHeight;
+    int maxValWidth, minValWidth, maxWidth;
+    int boxX = 0, boxY = 0, boxW = 0, boxH = 0;
+    int lblX = 0, lblY = 0;
+    int barX = 0, barY = 0, barW = 1, barH = 1;
+    int sx1, sy1, sx2, sy2, segLen = 0;
+    int segX[24], segY[24];
+    int maxValX, maxValY, minValX, minValY;
+    const char *labelStr;
+    int numSeg, j;
+    const Pixel textFg = MEDM_RGB(0, 0, 0);
 
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
 
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-	    if(widget) {
-		addCommonHandlers(widget, pb->updateTask->displayInfo);
-		XtManageChild(widget);
-	    } else {
-		return;
-	    }
-	    val.fval = (float) pr->value;
-	    XcBGUpdateValue(widget,&val);
-	    switch (dlBar->clrmod) {
-	    case STATIC :
-	    case DISCRETE :
-		break;
-	    case ALARM :
-		pr->monitorSeverityChanged = True;
-		XcBGUpdateBarForeground(widget,alarmColor(pr->severity));
-		break;
-	    }
-	} else {
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pb->updateTask);
-	}
+    if(!mm) {
+        MedmMonitor tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.dlElement = dlElement;
+        tmp.monitor = &dlBar->monitor;
+        tmp.limits = &dlBar->limits;
+        monitorGetStatus(displayInfo, dlElement, &tmp, &value, &fg, &bg, cr);
+        bg = displayInfo->colormap ? displayInfo->colormap[dlBar->monitor.bclr] :
+             MEDM_RGB(187,187,187);
+        featureFg = displayInfo->colormap ?
+            displayInfo->colormap[dlBar->monitor.clr] : MEDM_RGB(0,0,0);
+        value = 0.0;
+        if(value < dlBar->limits.lopr) value = dlBar->limits.lopr;
+        if(value > dlBar->limits.hopr) value = dlBar->limits.hopr;
     } else {
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pb->updateTask);
+        if(!monitorGetStatus(displayInfo, dlElement, mm, &value, &fg, &bg, cr))
+            return;
+        featureFg = fg;
     }
-}
 
-static void barUpdateGraphicalInfoCb(XtPointer cd) {
-    Record *pr = (Record *) cd;
-    MedmBar *pb = (MedmBar *) pr->clientData;
-    DlBar *dlBar = pb->dlElement->structure.bar;
-    Pixel pixel;
-    Widget widget = pb->dlElement->widget;
-    XcVType hopr, lopr, val;
-    short precision;
-    Arg args[4];
-    int nargs=0;
+    /* Xc monitor widgets are real children positioned at obj->x/y; the Cairo
+       canvas draws them in display coordinates via a local origin translate. */
+    cairo_save(cr);
+    cairo_translate(cr, obj->x, obj->y);
 
-    switch (pr->dataType) {
-    case DBF_STRING :
-	medmPostMsg(1,"barUpdateGraphicalInfoCb:\n"
-	  "  Illegal channel type for %s\n"
-	  "  Cannot attach bar\n",
-	  dlBar->monitor.rdbk);
-	return;
-    case DBF_ENUM :
-    case DBF_CHAR :
-    case DBF_INT :
-    case DBF_LONG :
-    case DBF_FLOAT :
-    case DBF_DOUBLE :
-	hopr.fval = (float) pr->hopr;
-	lopr.fval = (float) pr->lopr;
-	val.fval = (float) pr->value;
-	precision = pr->precision;
-	break;
-    default :
-	medmPostMsg(1,"barUpdateGraphicalInfoCb:\n"
-	  "  Unknown channel type for %s\n"
-	  "  Cannot attach bar\n",
-	  dlBar->monitor.rdbk);
-	return;
+    decorations = (dlBar->label == NO_DECORATIONS) ? False : True;
+    valueVisible = (dlBar->label == LIMITS || dlBar->label == CHANNEL) ?
+        True : False;
+    isVert = (dlBar->direction == UP || dlBar->direction == DOWN) ?
+        True : False;
+    reversed = (dlBar->direction == DOWN || dlBar->direction == LEFT) ?
+        True : False;
+    labelStr = (dlBar->label == CHANNEL) ? dlBar->monitor.rdbk : "";
+
+    fontIdx = monitorFontIndex(H / INDICATOR_FONT_DIVISOR);
+    ascent = medmFontAscent(fontIdx);
+    descent = medmFontDescent(fontIdx);
+    fontHeight = ascent;
+
+    monitorFormatValue(dlBar->limits.hopr, dlBar->limits.prec,
+                       upper, sizeof(upper));
+    monitorFormatValue(dlBar->limits.lopr, dlBar->limits.prec,
+                       lower, sizeof(lower));
+
+    numSeg = 0;
+    if(dlBar->label != LABEL_NONE && dlBar->label != NO_DECORATIONS) {
+        if(isVert)
+            numSeg = (obj->height > INDICATOR_OKAY_SIZE) ? 11 : 5;
+        else
+            numSeg = (obj->width > INDICATOR_OKAY_SIZE) ? 11 : 5;
     }
-    if((hopr.fval == 0.0) && (lopr.fval == 0.0)) {
-	hopr.fval += 1.0;
+
+    if(decorations) {
+        faceX = faceY = 2;
+        faceW = W - 4;
+        faceH = H - 4;
+    } else {
+        faceX = faceY = 0;
+        faceW = W;
+        faceH = H;
     }
-    if(widget != NULL) {
-      /* Set foreground pixel according to alarm */
-	pixel = (dlBar->clrmod == ALARM) ?
-	  alarmColor(pr->severity) :
-	  pb->updateTask->displayInfo->colormap[dlBar->monitor.clr];
-	XtSetArg(args[nargs], XcNbarForeground, pixel); nargs++;
 
-      /* Set Channel and User limits (if apparently not set yet) */
-	dlBar->limits.loprChannel = lopr.fval;
-	if(dlBar->limits.loprSrc != PV_LIMITS_USER &&
-	  dlBar->limits.loprUser == LOPR_DEFAULT) {
-	    dlBar->limits.loprUser = lopr.fval;
-	}
-	dlBar->limits.hoprChannel = hopr.fval;
-	if(dlBar->limits.hoprSrc != PV_LIMITS_USER &&
-	  dlBar->limits.hoprUser == HOPR_DEFAULT) {
-	    dlBar->limits.hoprUser = hopr.fval;
-	}
-	dlBar->limits.precChannel = precision;
-	if(dlBar->limits.precSrc != PV_LIMITS_USER &&
-	  dlBar->limits.precUser == PREC_DEFAULT) {
-	    dlBar->limits.precUser = precision;
-	}
-
-      /* Set values in the widget if src is Channel */
-	if(dlBar->limits.loprSrc == PV_LIMITS_CHANNEL) {
-	    dlBar->limits.lopr = lopr.fval;
-	    XtSetArg(args[nargs], XcNlowerBound, lopr.lval); nargs++;
-	}
-	if(dlBar->limits.hoprSrc == PV_LIMITS_CHANNEL) {
-	    dlBar->limits.hopr = hopr.fval;
-	    XtSetArg(args[nargs], XcNupperBound, hopr.lval); nargs++;
-	}
-	if(dlBar->limits.precSrc == PV_LIMITS_CHANNEL) {
-	    dlBar->limits.prec = precision;
-	    XtSetArg(args[nargs], XcNdecimals, (int)precision); nargs++;
-	}
-	XtSetValues(widget, args, nargs);
-	XcBGUpdateValue(widget, &val);
+    if(isVert) {
+        maxValWidth = medmTextWidth(fontIdx, upper);
+        minValWidth = medmTextWidth(fontIdx, lower);
+    } else {
+        maxValWidth = medmTextWidth(fontIdx, lower);
+        minValWidth = medmTextWidth(fontIdx, upper);
     }
-}
+    maxWidth = MAX(minValWidth, maxValWidth) + 2 * 2;
+    if(numSeg == 0) maxWidth = faceW - 2 * 2;
 
-static void barDestroyCb(XtPointer cd) {
-    MedmBar *pb = (MedmBar *) cd;
-    if(pb) {
-	medmDestroyRecord(pb->record);
-	if(pb->dlElement) pb->dlElement->data = NULL;
-	free((char *)pb);
+    if(valueVisible) {
+        boxX = W / 2 - maxWidth / 2;
+        if(isVert)
+            boxY = H - fontHeight - 3 * 2;
+        else
+            boxY = H - fontHeight - 2 * 2 - 2;
+        boxW = maxWidth;
+        boxH = fontHeight;
+    } else {
+        /* Original Xc BarGraph still reserves the hidden value box y at
+           height - 2*shade_depth; bar geometry depends on it. */
+        boxX = 0;
+        boxY = H - 2 * 2;
+        boxW = 0;
+        boxH = 0;
     }
-    return;
-}
 
-static void barGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmBar *pb = (MedmBar *) cd;
-    *count = 1;
-    record[0] = pb->record;
+    if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+        lblX = W / 2 - medmTextWidth(fontIdx, labelStr) / 2;
+        lblY = faceY + ascent + 1;
+    } else {
+        lblX = faceX;
+        lblY = faceY;
+    }
+
+    if(decorations) {
+        if(isVert) {
+            barX = faceX + (numSeg > 0 ? maxWidth + faceW / 32 : 0) + 2 * 2;
+            barY = lblY + descent + 2 * 2;
+            barW = MAX(0, faceW - barX - 2);
+            barH = boxY - barY - (valueVisible ? fontHeight - descent : 2 * 2);
+        } else {
+            barX = faceX + faceW / 16 + 2;
+            barY = lblY + (numSeg > 0 ? fontHeight / 2 + faceH / 8 + 1 : 0)
+                   + 2 * 2;
+            barW = (9 * faceW) / 10 - 2 * 2;
+            barH = MAX(1, boxY - barY - (valueVisible ? fontHeight : 0) - 2);
+        }
+    } else {
+        barX = 0;
+        barY = 0;
+        barW = faceW;
+        barH = faceH;
+    }
+    if(barW < 0) barW = 0;
+
+    if(isVert) {
+        sx1 = barX - 2 - faceW / 32;
+        sy1 = barY;
+        sx2 = sx1;
+        sy2 = barY + barH;
+    } else {
+        sx1 = barX;
+        sy1 = barY - 2 - faceH / 32;
+        sx2 = barX + barW;
+        sy2 = sy1;
+    }
+
+    if(numSeg > 0) {
+        int spacing;
+        if(isVert) {
+            segLen = faceW / 16;
+            spacing = barH / (numSeg + 1);
+            for(j = 0; j < numSeg; j++) {
+                segX[j] = sx1 - segLen;
+                segY[j] = sy1 + (j + 1) * spacing;
+            }
+        } else {
+            segLen = faceH / 16;
+            spacing = barW / (numSeg + 1);
+            for(j = 0; j < numSeg; j++) {
+                segX[j] = sx1 + (j + 1) * spacing;
+                segY[j] = sy1 - segLen;
+            }
+        }
+    }
+
+    if(isVert) {
+        int fontCenter = ((ascent + descent) / 2) - descent;
+        maxValX = MAX(2, sx2 - maxValWidth);
+        maxValY = sy1 + fontCenter;
+        minValX = MAX(2, sx2 - minValWidth);
+        minValY = sy2 + fontCenter;
+    } else {
+        maxValX = MIN(faceW + 2 - maxValWidth, sx2 - maxValWidth / 2);
+        maxValY = minValY = sy1 - segLen - 1;
+        minValX = MAX(2, sx1 - minValWidth / 2);
+    }
+
+    /* Redisplay */
+    if(decorations) {
+        medmDrawBevel(cr, 0, 0, W, H, True, bg);
+        cairo_save(cr);
+        cairo_rectangle(cr, faceX, faceY, faceW, faceH);
+        cairo_clip(cr);
+        if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+            medmDrawText(cr, fontIdx, lblX, lblY, labelStr, textFg);
+        }
+        if(numSeg > 0) {
+            if(isVert) {
+                monitorVLine(cr, sx1, sy1, sy2, textFg);
+            } else {
+                monitorHLine(cr, sx1, sx2, sy1, textFg);
+                monitorVLine(cr, sx1, sy1 - segLen, sy1, textFg);
+                monitorVLine(cr, sx2, sy2 - segLen, sy2, textFg);
+            }
+            for(j = 0; j < numSeg; j++) {
+                if(isVert)
+                    monitorHLine(cr, segX[j], sx1, segY[j], textFg);
+                else
+                    monitorVLine(cr, segX[j], segY[j], sy1, textFg);
+            }
+            if(!reversed) {
+                medmDrawText(cr, fontIdx, maxValX, maxValY, upper, textFg);
+                medmDrawText(cr, fontIdx, minValX, minValY, lower, textFg);
+            } else {
+                medmDrawText(cr, fontIdx, maxValX, maxValY, lower, textFg);
+                medmDrawText(cr, fontIdx, minValX, minValY, upper, textFg);
+            }
+        }
+        cairo_restore(cr);
+
+        medmDrawBevel(cr, barX - 2, barY - 2, barW + 4, barH + 4, False, bg);
+        if(valueVisible) {
+            medmDrawBevel(cr, boxX - 2, boxY - 2, boxW + 4, boxH + 4,
+                          False, bg);
+        }
+    }
+
+    /* Draw_display */
+    monitorFillRect(cr, barX, barY, barW, barH, bg);
+    {
+        int len = isVert ? barH : barW;
+        int mid = len / 2;
+        int d, x = barX, y = barY, w = barW, h = barH;
+        float valf = (float)value;
+        float lof = (float)dlBar->limits.lopr;
+        float hif = (float)dlBar->limits.hopr;
+        float dim = monitorCorrelateF(valf - lof, hif - lof, (float)len);
+        d = (int)(dim + .49);
+        if(d < 0) d = 0;
+        if(d > len) d = len;
+        if(dlBar->fillmod == FROM_CENTER) {
+            if(isVert) {
+                if(d > mid) {
+                    y = reversed ? barY + mid : barY + len - d;
+                    h = d - mid;
+                } else {
+                    y = reversed ? barY + d : barY + mid;
+                    h = mid - d;
+                }
+            } else {
+                if(d > mid) {
+                    x = reversed ? barX + len - d : barX + mid;
+                    w = d - mid;
+                } else {
+                    x = reversed ? barX + mid : barX + d;
+                    w = mid - d;
+                }
+            }
+        } else {
+            if(isVert) {
+                y = reversed ? barY : barY + len - d;
+                h = d;
+            } else {
+                x = reversed ? barX + len - d : barX;
+                w = d;
+            }
+        }
+        if(w > 0 && h > 0) monitorFillRect(cr, x, y, w, h, featureFg);
+    }
+    if(decorations && valueVisible) {
+        monitorFormatValue(value, dlBar->limits.prec, valStr, sizeof(valStr));
+        monitorDrawValueText(cr, fontIdx, boxX, boxY, boxW, boxH, valStr);
+    }
+    cairo_restore(cr);
 }
 
 DlElement *createDlBar(DlElement *p)
@@ -521,7 +446,8 @@ DlElement *parseBar(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-void writeDlBar( FILE *stream, DlElement *dlElement, int level) {
+void writeDlBar(FILE *stream, DlElement *dlElement, int level)
+{
     int i;
     char indent[16];
     DlBar *dlBar = dlElement->structure.bar;
@@ -554,7 +480,8 @@ void writeDlBar( FILE *stream, DlElement *dlElement, int level) {
     fprintf(stream,"\n%s}",indent);
 }
 
-static void barInheritValues(ResourceBundle *pRCB, DlElement *p) {
+static void barInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlBar *dlBar = p->structure.bar;
     medmGetValues(pRCB,
       RDBK_RC,       &(dlBar->monitor.rdbk),
@@ -571,12 +498,12 @@ static void barInheritValues(ResourceBundle *pRCB, DlElement *p) {
 static void barGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
 {
     DlBar *dlBar = pE->structure.bar;
-
     *(ppL) = &(dlBar->limits);
     *(pN) = dlBar->monitor.rdbk;
 }
 
-static void barGetValues(ResourceBundle *pRCB, DlElement *p) {
+static void barGetValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlBar *dlBar = p->structure.bar;
     medmGetValues(pRCB,
       X_RC,          &(dlBar->object.x),
@@ -597,15 +524,12 @@ static void barGetValues(ResourceBundle *pRCB, DlElement *p) {
 static void barSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlBar *dlBar = p->structure.bar;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlBar->monitor.bclr),
-      -1);
+    medmGetValues(pRCB, BCLR_RC, &(dlBar->monitor.bclr), -1);
 }
 
 static void barSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlBar *dlBar = p->structure.bar;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlBar->monitor.clr),
-      -1);
+    medmGetValues(pRCB, CLR_RC, &(dlBar->monitor.clr), -1);
 }
+

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MEDM
+GenericName=EPICS Display Manager
+Comment=Motif Editor and Display Manager for EPICS
+Exec=medm
+TryExec=medm
+Icon=medm
+Terminal=false
+Categories=Science;Engineering;
+Keywords=EPICS;MEDM;Editor;Display Manager;Control System;
+StartupNotify=true
+StartupWMClass=medm

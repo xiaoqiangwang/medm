@@ -18,13 +18,6 @@
 #include "medm.h"
 #include <ctype.h>
 
-#include <X11/keysym.h>
-#include <Xm/MwmUtil.h>
-
-/* KE: The following is included for XtMoveWidget.  However, it shouldn't be
- * necessary to include P (private) header files in applications.) */
-#include <X11/IntrinsicP.h>
-
 void parseAttr(DisplayInfo *displayInfo, DlBasicAttribute *attr);
 void parseDynamicAttr(DisplayInfo *displayInfo, DlDynamicAttribute *dynAttr);
 void parseDynAttrMod(DisplayInfo *displayInfo, DlDynamicAttribute *dynAttr);
@@ -175,102 +168,32 @@ void writeDlFile(FILE *stream, DlFile *dlFile, int level)
  */
 void executeDlColormap(DisplayInfo *displayInfo, DlColormap *dlColormap)
 {
-    int i;
-    Dimension width, height;
-    XtGCMask valueMask;
-    XGCValues values;
-    int j;
+    int i, ncolors;
 
-    if(!displayInfo) return;
+    if(!displayInfo || !dlColormap) return;
 
   /* Only do the colormap the first time */
     if(!displayInfo->colormap) {
-	displayInfo->colormap = (Pixel *)malloc(dlColormap->ncolors *
-	  sizeof(Pixel));
-	displayInfo->dlColormapSize = dlColormap->ncolors;
-
-      /* Allocate the X colormap from dlColormap data */
-	j = 0;
-	for(i = 0; i < dlColormap->ncolors; i++) {
-	    XColor color;
-
-	  /* Scale [0,255] to [0,65535] */
-	    color.red   = (unsigned short) COLOR_SCALE*(dlColormap->dl_color[i].r);
-	    color.green = (unsigned short) COLOR_SCALE*(dlColormap->dl_color[i].g);
-	    color.blue  = (unsigned short) COLOR_SCALE*(dlColormap->dl_color[i].b);
-	  /* Allocate a shareable color cell with closest RGB value */
-	    if(XAllocColor(display,cmap,&color)) {
-		displayInfo->colormap[displayInfo->dlColormapCounter] = color.pixel;
-	    } else {
-		j++;
-		displayInfo->colormap[displayInfo->dlColormapCounter] = unphysicalPixel;
-	    }
-
-	    if(displayInfo->dlColormapCounter < displayInfo->dlColormapSize)
-	      displayInfo->dlColormapCounter++;
-	    else
-	      medmPrintf(1,"\nexecuteDlColormap:  Too many colormap entries\n");
-	  /* Just keep rewriting that last colormap entry */
-	}
-	if(j) {
-	    medmPrintf(1,"\nexecuteDlColormap: "
-	      "Cannot not allocate %d of %d pixels\n",
-	      j,dlColormap->ncolors);
-	}
+        ncolors = dlColormap->ncolors;
+        if(ncolors < 1) ncolors = 1;
+        if(ncolors > DL_MAX_COLORS) ncolors = DL_MAX_COLORS;
+        displayInfo->colormap = (Pixel *)malloc(ncolors * sizeof(Pixel));
+        if(!displayInfo->colormap) return;
+        displayInfo->dlColormapSize = ncolors;
+        displayInfo->dlColormapCounter = ncolors;
+        for(i = 0; i < ncolors; i++) {
+            displayInfo->colormap[i] = MEDM_RGB(
+                dlColormap->dl_color[i].r,
+                dlColormap->dl_color[i].g,
+                dlColormap->dl_color[i].b);
+        }
     }
 
-  /* Set the background of the display  */
-    XtVaSetValues(displayInfo->drawingArea,
-      XmNbackground,
-      displayInfo->colormap[displayInfo->drawingAreaBackgroundColor],
-      NULL);
-
-  /* Create the drawing area pixmap */
-    XtVaGetValues(displayInfo->drawingArea,
-      XmNwidth,(Dimension *)&width,
-      XmNheight,(Dimension *)&height,
-      NULL);
-    if(displayInfo->drawingAreaPixmap) {
-	XFreePixmap(display,displayInfo->drawingAreaPixmap);
-    }
-    if(displayInfo->updatePixmap) {
-	XFreePixmap(display,displayInfo->updatePixmap);
-    }
-    displayInfo->drawingAreaPixmap =
-      XCreatePixmap(display, RootWindow(display,screenNum),
-	MAX(1,width),MAX(1,height),
-	DefaultDepth(display,screenNum));
-    displayInfo->updatePixmap =
-      XCreatePixmap(display, RootWindow(display,screenNum),
-	MAX(1,width),MAX(1,height),
-	DefaultDepth(display,screenNum));
-
-  /* Create the GC */
-    valueMask = GCForeground | GCBackground ;
-    values.foreground =
-      displayInfo->colormap[displayInfo->drawingAreaBackgroundColor];
-    values.background =
-      displayInfo->colormap[displayInfo->drawingAreaBackgroundColor];
-    if(displayInfo->gc) {
-	XFreeGC(display,displayInfo->gc);
-    }
-    displayInfo->gc = XCreateGC(display,XtWindow(displayInfo->drawingArea),
-      valueMask,&values);
-  /* Eliminate events that we do not handle anyway */
-  /* Pointed out by Chris Larrieu.  This one is the important one. */
-    XSetGraphicsExposures(display,displayInfo->gc,False);
-
-    XFillRectangle(display,displayInfo->drawingAreaPixmap,
-      displayInfo->gc,0,0,width,height);
-    XFillRectangle(display,displayInfo->updatePixmap,
-      displayInfo->gc,0,0,width,height);
-    XSetForeground(display,displayInfo->gc,
-      displayInfo->colormap[displayInfo->drawingAreaForegroundColor]);
-
-  /* Draw grid */
-    if(displayInfo->grid->gridOn && globalDisplayListTraversalMode == DL_EDIT)
-      drawGrid(displayInfo);
-
+  /* Draw grid (edit mode) and repaint */
+    if(displayInfo->grid && displayInfo->grid->gridOn &&
+       globalDisplayListTraversalMode == DL_EDIT)
+        drawGrid(displayInfo);
+    medmRequestRedraw(displayInfo);
 }
 
 
@@ -509,26 +432,10 @@ void writeDlColormap(FILE *stream, DlColormap *dlColormap, int level)
 
 void executeDlBasicAttribute(DisplayInfo *displayInfo, DlBasicAttribute *attr)
 {
-    unsigned long gcValueMask;
-    XGCValues gcValues;
-
-    gcValueMask = GCForeground | GCBackground | GCLineStyle | GCLineWidth |
-      GCCapStyle | GCJoinStyle | GCFillStyle;
-    gcValues.foreground = displayInfo->colormap[attr->clr];
-    gcValues.background = displayInfo->colormap[attr->clr];
-
-    switch (attr->style) {
-    case SOLID : gcValues.line_style = LineSolid; break;
-    case DASH  : gcValues.line_style = LineOnOffDash; break;
-    default    : gcValues.line_style = LineSolid; break;
-    }
-
-    gcValues.line_width = attr->width;
-    gcValues.cap_style = CapButt;
-    gcValues.join_style = JoinRound;
-    gcValues.fill_style = FillSolid;
-
-    XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
+    /* Rendering attributes are applied directly in each object's Cairo
+       draw method.  Kept for dispatch-table compatibility. */
+    UNREFERENCED(displayInfo);
+    UNREFERENCED(attr);
 }
 
 void parseBasicAttribute(DisplayInfo *displayInfo, DlBasicAttribute *attr)
@@ -1572,10 +1479,6 @@ void widgetMove(DlElement *dlElement, int xOffset, int yOffset)
 {
     dlElement->structure.rectangle->object.x += xOffset;
     dlElement->structure.rectangle->object.y += yOffset;
-    if(dlElement->widget)
-      XtMoveWidget(dlElement->widget,
-	dlElement->structure.rectangle->object.x,
-	dlElement->structure.rectangle->object.y);
 }
 
 void genericScale(DlElement *dlElement, int xOffset, int yOffset)
@@ -1627,10 +1530,6 @@ void genericOrient(DlElement *dlElement, int type, int xCenter, int yCenter)
 	dlElement->structure.rectangle->object.height = MAX(1,height);
 	break;
     }
-    if(dlElement->widget)
-      XtMoveWidget(dlElement->widget,
-	dlElement->structure.rectangle->object.x,
-	dlElement->structure.rectangle->object.y);
 }
 
 /* Destroy an element and free its structure.  displayInfo is not
@@ -1646,42 +1545,14 @@ void genericDestroy(DisplayInfo *displayInfo, DlElement *pE)
 
 void hideDrawnElement(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    DlObject *po;
-    XRectangle rect;
-
     if(!displayInfo || !dlElement) return;
     dlElement->hidden = True;
-
-  /* Disable any update tasks */
-    updateTaskDisableTask(dlElement);
-
-  /* Add the region to the exposed region */
-    if(dlElement->updateType == STATIC_GRAPHIC) {
-	po = &(dlElement->structure.rectangle->object);
-	rect.x = po->x;
-	rect.y = po->y;
-	rect.width = po->width;
-	rect.height = po->height;
-	XUnionRectWithRegion(&rect, updateTaskExposedRegion,
-	  updateTaskExposedRegion);
-    }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideWidgetElement(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    Widget widget;
-
-    if(!displayInfo || !dlElement) return;
-    dlElement->hidden = True;
-
-  /* Disable any update tasks */
-    updateTaskDisableTask(dlElement);
-
-  /* Unmanage the widget */
-    widget = dlElement->widget;
-    if(widget && XtIsManaged(widget)) {
-	XtUnmanageChild(widget);
-    }
+    hideDrawnElement(displayInfo, dlElement);
 }
 
 /* Destroy an element but don't free its structure.  Use to remove it

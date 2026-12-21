@@ -18,24 +18,25 @@
 #include "medm.h"
 
 typedef struct _MedmArc {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+    DlElement        *dlElement;
     Record           **records;
+    DisplayInfo      *displayInfo;
 } MedmArc;
 
-static void arcDraw(XtPointer cd);
 static void arcUpdateValueCb(XtPointer cd);
-static void arcDestroyCb(XtPointer cd);
-static void arcGetRecord(XtPointer, Record **, int *);
+static void arcDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void arcCleanup(DlElement *dlElement);
 static void arcInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void arcSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
 static void arcGetValues(ResourceBundle *pRCB, DlElement *p);
 static void arcOrient(DlElement *dlElement, int type, int xCenter,
   int yCenter);
+static void arcDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                           cairo_t *cr);
 
 static DlDispatchTable arcDlDispatchTable = {
     createDlArc,
-    NULL,
+    arcDestroy,
     executeDlArc,
     hideDlArc,
     writeDlArc,
@@ -48,34 +49,91 @@ static DlDispatchTable arcDlDispatchTable = {
     genericScale,
     arcOrient,
     NULL,
-    NULL};
+    arcCleanup,
+    arcDrawElement
+};
 
-static void drawArc(MedmArc *pa) {
-    unsigned int lineWidth;
-    DisplayInfo *displayInfo = pa->updateTask->displayInfo;
-    Widget widget = pa->updateTask->displayInfo->drawingArea;
-    Display *display = XtDisplay(widget);
-    DlArc *dlArc = pa->dlElement->structure.arc;
+static void arcUpdateValueCb(XtPointer cd)
+{
+    Record *pR = (Record *)cd;
+    MedmArc *pa = (MedmArc *)pR->clientData;
+    if(pa && pa->displayInfo) medmRequestRedraw(pa->displayInfo);
+}
 
-    lineWidth = (dlArc->attr.width+1)/2;
+static void drawArcShape(cairo_t *cr, DlArc *dlArc, Pixel color)
+{
+    double lineWidth;
+    double cx, cy, rx, ry;
+    double a0, a1;
+    Boolean fullCircle;
+
+    medmSetSourcePixel(cr, color);
     if(dlArc->attr.fill == F_SOLID) {
-	XFillArc(display,displayInfo->updatePixmap,displayInfo->gc,
-	  dlArc->object.x,dlArc->object.y,
-	  dlArc->object.width,dlArc->object.height,dlArc->begin,dlArc->path);
+        cx = dlArc->object.x + dlArc->object.width / 2.0;
+        cy = dlArc->object.y + dlArc->object.height / 2.0;
+        rx = dlArc->object.width / 2.0;
+        ry = dlArc->object.height / 2.0;
     } else if(dlArc->attr.fill == F_OUTLINE) {
-	XDrawArc(display, displayInfo->updatePixmap, displayInfo->gc,
-	  dlArc->object.x + lineWidth,
-	  dlArc->object.y + lineWidth,
-	  dlArc->object.width - 2*lineWidth,
-	  dlArc->object.height - 2*lineWidth,dlArc->begin,dlArc->path);
+        lineWidth = (dlArc->attr.width + 1) / 2;
+        rx = (dlArc->object.width - 2 * lineWidth) / 2.0;
+        ry = (dlArc->object.height - 2 * lineWidth) / 2.0;
+        cx = dlArc->object.x + lineWidth + rx;
+        cy = dlArc->object.y + lineWidth + ry;
+    } else {
+        return;
+    }
+    if(rx <= 0 || ry <= 0) return;
+
+    a0 = -((double)dlArc->begin) * M_PI / (180.0 * 64.0);
+    a1 = -((double)(dlArc->begin + dlArc->path)) * M_PI / (180.0 * 64.0);
+    fullCircle = (abs(dlArc->path) >= 360 * 64) ? True : False;
+
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, rx, ry);
+    cairo_new_path(cr);
+    if(fullCircle) {
+        cairo_arc(cr, 0, 0, 1.0, 0, 2 * M_PI);
+    } else if(dlArc->attr.fill == F_SOLID) {
+        cairo_move_to(cr, 0, 0);
+        if(a1 < a0) {
+            cairo_arc_negative(cr, 0, 0, 1.0, a0, a1);
+        } else {
+            cairo_arc(cr, 0, 0, 1.0, a0, a1);
+        }
+        cairo_close_path(cr);
+    } else {
+        if(a1 < a0) {
+            cairo_arc_negative(cr, 0, 0, 1.0, a0, a1);
+        } else {
+            cairo_arc(cr, 0, 0, 1.0, a0, a1);
+        }
+    }
+    cairo_restore(cr);
+
+    if(dlArc->attr.fill == F_SOLID) {
+        cairo_fill(cr);
+    } else {
+        cairo_set_line_width(cr,
+            dlArc->attr.width > 0 ? dlArc->attr.width : 1);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        if(dlArc->attr.style == DASH) {
+            double dashes[2] = {4.0, 4.0};
+            cairo_set_dash(cr, dashes, 2, 0);
+        } else {
+            cairo_set_dash(cr, NULL, 0, 0);
+        }
+        cairo_stroke(cr);
     }
 }
 
 void executeDlArc(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    DlArc *dlArc = dlElement->structure.arc;
+    DlArc *dlArc;
 
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
+    dlArc = dlElement->structure.arc;
     if(dlElement->hidden) return;
 
     if(displayInfo->traversalMode == DL_EXECUTE &&
@@ -84,30 +142,17 @@ void executeDlArc(DisplayInfo *displayInfo, DlElement *dlElement)
 
 	if(dlElement->data) {
 	    pa = (MedmArc *)dlElement->data;
+            pa->displayInfo = displayInfo;
 	} else {
-	    pa = (MedmArc *)malloc(sizeof(MedmArc));
-	    dlElement->data = (void *)pa;
-	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    pa = (MedmArc *)calloc(1, sizeof(MedmArc));
 	    if(pa == NULL) {
 		medmPrintf(1,"\nexecuteDlArc: Memory allocation error\n");
 		return;
 	    }
-	  /* Pre-initialize */
-	    pa->updateTask = NULL;
-	    pa->records = NULL;
+	    dlElement->data = (void *)pa;
+	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    pa->displayInfo = displayInfo;
 	    pa->dlElement = dlElement;
-
-	    pa->updateTask = updateTaskAddTask(displayInfo,
-	      &(dlArc->object),
-	      arcDraw,
-	      (XtPointer)pa);
-
-	    if(pa->updateTask == NULL) {
-		medmPrintf(1,"\nexecuteDlArc: Memory allocation error\n");
-	    } else {
-		updateTaskAddDestroyCb(pa->updateTask,arcDestroyCb);
-		updateTaskAddNameCb(pa->updateTask,arcGetRecord);
-	    }
 	    if(!isStaticDynamic(&dlArc->dynAttr, True)) {
 		pa->records = medmAllocateDynamicRecords(&dlArc->dynAttr,
 		  arcUpdateValueCb, NULL, (XtPointer) pa);
@@ -116,130 +161,95 @@ void executeDlArc(DisplayInfo *displayInfo, DlElement *dlElement)
 	    }
 	}
     } else {
-      /* Static */
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
 	dlElement->updateType = STATIC_GRAPHIC;
-	executeDlBasicAttribute(displayInfo,&(dlArc->attr));
-	if(dlArc->attr.fill == F_SOLID) {
-	    XFillArc(display,drawable,displayInfo->gc,
-	      dlArc->object.x,dlArc->object.y,
-	      dlArc->object.width,dlArc->object.height,dlArc->begin,dlArc->path);
-	} else if(dlArc->attr.fill == F_OUTLINE) {
-	    unsigned int lineWidth = (dlArc->attr.width+1)/2;
-
-	    XDrawArc(display,drawable,displayInfo->gc,
-	      dlArc->object.x + lineWidth,
-	      dlArc->object.y + lineWidth,
-	      dlArc->object.width - 2*lineWidth,
-	      dlArc->object.height - 2*lineWidth,dlArc->begin,dlArc->path);
-	  }
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlArc(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
     hideDrawnElement(displayInfo, dlElement);
 }
 
-static void arcUpdateValueCb(XtPointer cd)
+static void arcDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                           cairo_t *cr)
 {
-    MedmArc *pa = (MedmArc *)((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pa->updateTask);
-}
+    DlArc *dlArc;
+    MedmArc *pa;
+    Record *pRec;
+    Pixel color;
 
-static void arcDraw(XtPointer cd)
-{
-    MedmArc *pa = (MedmArc *)cd;
-    Record *pR = pa->records?pa->records[0]:NULL;
-    DisplayInfo *displayInfo = pa->updateTask->displayInfo;
-    XGCValues gcValues;
-    unsigned long gcValueMask;
-    Display *display = XtDisplay(pa->updateTask->displayInfo->drawingArea);
-    DlArc *dlArc = pa->dlElement->structure.arc;
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlArc = dlElement->structure.arc;
+    pa = (MedmArc *)dlElement->data;
 
-    if(isConnected(pa->records)) {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	switch (dlArc->dynAttr.clr) {
-	case STATIC :
-	case DISCRETE:
-	    gcValues.foreground = displayInfo->colormap[dlArc->attr.clr];
-	    break;
-	case ALARM :
-	    gcValues.foreground = alarmColor(pR->severity);
-	    break;
-	default :
-	    gcValues.foreground = displayInfo->colormap[dlArc->attr.clr];
-	    medmPrintf(1,"\narcDraw: Unknown attribute\n");
-	    break;
-	}
-	gcValues.line_width = dlArc->attr.width;
-	gcValues.line_style = ((dlArc->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-
-      /* Draw depending on visibility */
-	if(calcVisibility(&dlArc->dynAttr, pa->records))
-	  drawArc(pa);
-	if(!pR->readAccess) {
-	    drawBlackRectangle(pa->updateTask);
-	}
-    } else if(isStaticDynamic(&dlArc->dynAttr, True)) {
-      /* clr and vis are both static */
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = displayInfo->colormap[dlArc->attr.clr];
-	gcValues.line_width = dlArc->attr.width;
-	gcValues.line_style = ((dlArc->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawArc(pa);
-    } else {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = WhitePixel(display,DefaultScreen(display));
-	gcValues.line_width = dlArc->attr.width;
-	gcValues.line_style = ((dlArc->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawArc(pa);
-
+    if(pa && pa->records) {
+        pRec = pa->records[0];
+        if(isConnected(pa->records)) {
+            switch(dlArc->dynAttr.clr) {
+            case ALARM:
+                color = pRec ? alarmColor(pRec->severity) : MEDM_RGB(255,0,0);
+                break;
+            case STATIC:
+            case DISCRETE:
+            default:
+                color = displayInfo->colormap ?
+                    displayInfo->colormap[dlArc->attr.clr] : MEDM_RGB(0,0,0);
+                break;
+            }
+            if(calcVisibility(&dlArc->dynAttr, pa->records)) {
+                drawArcShape(cr, dlArc, color);
+            }
+            if(pRec && !pRec->readAccess) {
+                cairo_set_source_rgb(cr, 0, 0, 0);
+                cairo_rectangle(cr,
+                    dlArc->object.x, dlArc->object.y,
+                    dlArc->object.width, dlArc->object.height);
+                cairo_fill(cr);
+            }
+        } else if(isStaticDynamic(&dlArc->dynAttr, True)) {
+            color = displayInfo->colormap ?
+                displayInfo->colormap[dlArc->attr.clr] : MEDM_RGB(0,0,0);
+            drawArcShape(cr, dlArc, color);
+        } else {
+            drawArcShape(cr, dlArc, MEDM_RGB(255,255,255));
+        }
+        return;
     }
+    color = displayInfo->colormap ?
+        displayInfo->colormap[dlArc->attr.clr] : MEDM_RGB(0,0,0);
+    drawArcShape(cr, dlArc, color);
 }
 
-static void arcDestroyCb(XtPointer cd)
+static void arcCleanup(DlElement *dlElement)
 {
-    MedmArc *pa = (MedmArc *)cd;
+    MedmArc *pa;
 
+    if(!dlElement) return;
+    pa = (MedmArc *)dlElement->data;
     if(pa) {
-	Record **records = pa->records;
-
-	if(records) {
+	if(pa->records) {
 	    int i;
-	    for(i=0; i < MAX_CALC_RECORDS; i++) {
-		if(records[i]) medmDestroyRecord(records[i]);
+	    for(i = 0; i < MAX_CALC_RECORDS; i++) {
+		if(pa->records[i]) medmDestroyRecord(pa->records[i]);
 	    }
-	    free((char *)records);
+	    free((char *)pa->records);
 	}
-	if(pa->dlElement) pa->dlElement->data = NULL;
+	dlElement->data = NULL;
 	free((char *)pa);
     }
-    return;
+    dlElement->widget = NULL;
 }
 
-static void arcGetRecord(XtPointer cd, Record **record, int *count)
+static void arcDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    MedmArc *pa = (MedmArc *)cd;
-    int i;
+    DlArc *dlArc;
 
-    *count = 0;
-    if(pa && pa->records) {
-	for(i=0; i < MAX_CALC_RECORDS; i++) {
-	    if(pa->records[i]) {
-		record[(*count)++] = pa->records[i];
-	    }
-	}
-    }
+    if(!dlElement) return;
+    dlArc = dlElement->structure.arc;
+    arcCleanup(dlElement);
+    free((char *)dlArc);
+    destroyDlElement(displayInfo, dlElement);
 }
 
 DlElement *createDlArc(DlElement *p)

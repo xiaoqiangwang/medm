@@ -201,7 +201,10 @@ void controlAttributeInit(DlControl *control);
 /* dialogs.c */
 void popupPrintSetup(void);
 void popupPvInfo(DisplayInfo *displayInfo);
+void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el);
 void popupPvLimits(DisplayInfo *displayInfo);
+DlLimits *medmGetElementLimits(DlElement *el);
+void medmShowPvLimitsDialog(DisplayInfo *di, DlElement *el);
 void updatePvLimits(DlLimits *limits);
 void createPvInfoDlg(void);
 Record **getPvInfoFromDisplay(DisplayInfo *displayInfo, int *count,
@@ -265,17 +268,10 @@ void mainFileMenuSimpleCallback(Widget w, XtPointer cd, XtPointer cbs);
 void medmExit();
 Boolean medmSaveDisplay(DisplayInfo *, char *, Boolean);
 
-/* medmCA.c and medmCdev.cc */
-#ifdef MEDM_CDEV
-# define medmCAInitialize medmCDEVInitialize
-# define medmCATerminate medmCDEVTerminate
-int  medmCDEVInitialize(void);
-void medmCDEVTerminate(void);
-#else
+/* medmCA.c */
 int medmCAInitialize(void);
 void medmCATerminate(void);
 void caTaskGetInfo(int *channelCount, int *channelConnected, int *caEventCount);
-#endif
 Record *medmAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
   void (*updateGraphicalInfoCb)(XtPointer), XtPointer clientData);
 Record *medmAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPointer),
@@ -323,6 +319,7 @@ void traceAttributeInit(DlTrace *trace);
 /* medmPixmap.c */
 void medmInitializeImageCache(void);
 void medmClearImageCache(void);
+GdkPixbuf *medmPalettePixbufNew(const char *name);
 
 /* medmRelatedDisplay.c */
 void relatedDisplayDataDialogPopup(Widget w);
@@ -633,13 +630,6 @@ int XPatchFreeGC(Display *dpy,  GC gc);
 int XPatchFreePixmap(Display *dpy, Pixmap pixmap);
 #endif
 
-/* xgif.c */
-Boolean initializeGIF(DisplayInfo *displayInfo, DlImage *dlImage);
-void drawGIF(DisplayInfo *displayInfo, DlImage *dlImage, Drawable drawable);
-void resizeGIF(DlImage *dlImage);
-void freeGIF(DlImage *dlImage);
-void copyGIF(DlImage *dlImage1, DlImage *dlImage2);
-
 /* medmCommon.c */
 void objectAttributeInit(DlObject *object);
 void basicAttributeInit(DlBasicAttribute *attr);
@@ -678,5 +668,104 @@ DlColormap *parseAndExtractExternalColormap(DisplayInfo *displayInfo,
   char *filename);
 void parseAndSkip(DisplayInfo *displayInfo);
 TOKEN getToken(DisplayInfo *displayInfo, char *word);
+
+
+/* GTK/Cairo shared monitor runtime and drawing helpers */
+typedef struct _MedmMonitor {
+    DlElement        *dlElement;
+    Record           *record;
+    DisplayInfo      *displayInfo;
+    DlMonitor        *monitor;
+    DlLimits         *limits;
+} MedmMonitor;
+void monitorUpdateValueCb(XtPointer cd);
+void monitorUpdateGraphicalInfoCb(XtPointer cd);
+void monitorExecute(DisplayInfo *displayInfo, DlElement *dlElement,
+                    DlMonitor *monitor, DlLimits *limits);
+void monitorCleanup(DlElement *dlElement);
+void monitorDestroy(DisplayInfo *displayInfo, DlElement *dlElement,
+                    size_t structSize);
+Boolean monitorGetStatus(DisplayInfo *displayInfo, DlElement *dlElement,
+                         MedmMonitor *mm, double *value,
+                         Pixel *fg, Pixel *bg, cairo_t *cr);
+Pixel pixelBlend(Pixel a, Pixel b, double t);
+void medmBevel(cairo_t *cr, double x, double y, double w, double h,
+               Boolean raised, Pixel face);
+double medmCorrelate(double from_val, double from_range, double to_range);
+void monitorFormatValue(double value, short prec, char *buf, size_t n);
+void monitorFillRect(cairo_t *cr, int x, int y, int w, int h, Pixel color);
+void monitorHLine(cairo_t *cr, int x1, int x2, int y, Pixel color);
+void monitorVLine(cairo_t *cr, int x, int y1, int y2, Pixel color);
+void monitorFillPolygon(cairo_t *cr, const int pts[][2], int n,
+                        int clipX, int clipY, int clipW, int clipH,
+                        Pixel color);
+void monitorLine(cairo_t *cr, int x1, int y1, int x2, int y2, Pixel color);
+void monitorValuePosition(int fontIdx, const char *text,
+                          int boxX, int boxY, int boxW, int boxH,
+                          int *vx, int *vy);
+void monitorDrawValueText(cairo_t *cr, int fontIdx,
+                          int boxX, int boxY, int boxW, int boxH,
+                          const char *text);
+int monitorFontIndex(double preferredHeight);
+void monitorDrawValueBox(cairo_t *cr, DlObject *obj, int ix, int iy,
+                         int iw, int ih, int fontIdx, Pixel bg,
+                         Pixel fg, double value, short prec);
+void monitorDrawLabel(cairo_t *cr, int ix, int iy, const char *label,
+                      int fontIdx, Pixel fg);
+float monitorCorrelateF(float from_val, float from_range, float to_range);
+
+
+/* GTK/Cairo shared controller runtime */
+typedef struct _MedmController {
+    DlElement        *dlElement;
+    Record           *record;
+    DisplayInfo      *displayInfo;
+    Boolean          pressed;
+    Boolean          dragging;
+    Boolean          updatesDisabled;
+    Boolean          localValueValid;
+    double           pressValue;
+    double           localValue;
+    double           releaseValue;
+    double           dragOffsetFrac;
+    int              pressIndex;
+} MedmController;
+void controllerUpdateValueCb(XtPointer cd);
+void controllerUpdateGraphicalInfoCb(XtPointer cd);
+MedmController *controllerGet(DlElement *el);
+MedmController *controllerCreate(DisplayInfo *displayInfo,
+                                 DlElement *dlElement,
+                                 const char *chan, Boolean withRecord);
+void controllerCleanup(DlElement *dlElement);
+void controllerDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+void controllerFillRect(cairo_t *cr, DlObject *obj, Pixel color);
+gboolean nativeMenuPopoverUnparentIdle(gpointer data);
+void nativeMenuPopoverClosed(GtkWidget *popover, gpointer user_data);
+GtkWidget *createNativeMenuPopover(DisplayInfo *di, DlElement *el,
+                                   const char *const *labels,
+                                   const int *indices, int n,
+                                   double x, double y,
+                                   double width, double height,
+                                   GCallback activateCb);
+int controllerFontIndex(double height, double factor);
+Boolean controllerStateCheck(DisplayInfo *displayInfo, DlElement *el,
+                             MedmController *pc, cairo_t *cr,
+                             Pixel *fg, Pixel *bg, Pixel alarmFg,
+                             Boolean *isAlarm);
+void valuatorPress(DisplayInfo *di, DlElement *el, double x, double y,
+                   GdkModifierType state);
+void valuatorMotion(DisplayInfo *di, DlElement *el, double x, double y);
+void valuatorRelease(DisplayInfo *di, DlElement *el);
+void messageButtonPress(DisplayInfo *di, DlElement *el);
+void messageButtonRelease(DisplayInfo *di, DlElement *el);
+void choiceButtonPress(DisplayInfo *di, DlElement *el, double x, double y);
+void choiceButtonRelease(DisplayInfo *di, DlElement *el, double x, double y);
+void menuPress(DisplayInfo *di, DlElement *el);
+void relatedDisplayPress(DisplayInfo *di, DlElement *el, double x, double y,
+                         GdkModifierType state);
+void relatedDisplayRelease(DisplayInfo *di, DlElement *el, double x, double y,
+                           GdkModifierType state);
+void shellCommandPress(DisplayInfo *di, DlElement *el);
+void shellCommandRelease(DisplayInfo *di, DlElement *el, double x, double y);
 
 #endif  /* __PROTO_H__ */

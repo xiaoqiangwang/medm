@@ -15,28 +15,26 @@
  *****************************************************************************
 */
 
-#define DEBUG_COMPOSITE 0
-#define DEBUG_CREATE 0
-
 #include "medm.h"
 
 typedef struct _MedmRectangle {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+    DlElement        *dlElement;
     Record           **records;
+    DisplayInfo      *displayInfo;
 } MedmRectangle;
 
-static void rectangleDraw(XtPointer cd);
 static void rectangleUpdateValueCb(XtPointer cd);
-static void rectangleDestroyCb(XtPointer cd);
-static void rectangleGetRecord(XtPointer, Record **, int *);
+static void rectangleDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void rectangleCleanup(DlElement *dlElement);
 static void rectangleInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void rectangleSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
 static void rectangleGetValues(ResourceBundle *pRCB, DlElement *p);
+static void rectangleDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                                 cairo_t *cr);
 
 static DlDispatchTable rectangleDlDispatchTable = {
     createDlRectangle,
-    NULL,
+    rectangleDestroy,
     executeDlRectangle,
     hideDlRectangle,
     writeDlRectangle,
@@ -49,50 +47,61 @@ static DlDispatchTable rectangleDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    rectangleCleanup,
+    rectangleDrawElement
+};
 
-static void drawRectangle(MedmRectangle *pr)
+static void rectangleUpdateValueCb(XtPointer cd)
 {
-    unsigned int lineWidth;
-    DisplayInfo *displayInfo = pr->updateTask->displayInfo;
-    Widget widget = pr->updateTask->displayInfo->drawingArea;
-    Display *display = XtDisplay(widget);
-    DlRectangle *dlRectangle = pr->dlElement->structure.rectangle;
+    Record *pR = (Record *)cd;
+    MedmRectangle *pr = (MedmRectangle *)pR->clientData;
+    if(pr && pr->displayInfo) {
+        medmRequestRedraw(pr->displayInfo);
+    }
+}
 
-#if DEBUG_COMPOSITE
-    DlObject *po = &(pr->dlElement->structure.composite->object);
+static void drawRectangleShape(cairo_t *cr, DlRectangle *dlRectangle,
+                               Pixel color)
+{
+    double lineWidth;
+    double lw;
 
-    print("drawRectangle: [%d,%d]\n",po->x,po->y);
-#endif
-
-    lineWidth = (dlRectangle->attr.width+1)/2;
+    medmSetSourcePixel(cr, color);
     if(dlRectangle->attr.fill == F_SOLID) {
-	XFillRectangle(display,displayInfo->updatePixmap,displayInfo->gc,
-          dlRectangle->object.x,dlRectangle->object.y,
-          dlRectangle->object.width,dlRectangle->object.height);
+        cairo_rectangle(cr,
+            dlRectangle->object.x, dlRectangle->object.y,
+            (double)dlRectangle->object.width,
+            (double)dlRectangle->object.height);
+        cairo_fill(cr);
     } else if(dlRectangle->attr.fill == F_OUTLINE) {
-	XDrawRectangle(display,displayInfo->updatePixmap,displayInfo->gc,
-	  dlRectangle->object.x + lineWidth,
-	  dlRectangle->object.y + lineWidth,
-	  dlRectangle->object.width - 2*lineWidth,
-	  dlRectangle->object.height - 2*lineWidth);
+        lineWidth = (dlRectangle->attr.width + 1) / 2;
+        lw = dlRectangle->attr.width > 0 ? dlRectangle->attr.width : 1;
+        cairo_set_line_width(cr, lw);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        if(dlRectangle->attr.style == DASH) {
+            double dashes[2] = {4.0, 4.0};
+            cairo_set_dash(cr, dashes, 2, 0);
+        } else {
+            cairo_set_dash(cr, NULL, 0, 0);
+        }
+        cairo_rectangle(cr,
+            dlRectangle->object.x + lineWidth,
+            dlRectangle->object.y + lineWidth,
+            (double)dlRectangle->object.width - 2 * lineWidth,
+            (double)dlRectangle->object.height - 2 * lineWidth);
+        cairo_stroke(cr);
     }
 }
 
 void executeDlRectangle(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    DlRectangle *dlRectangle = dlElement->structure.rectangle;
+    DlRectangle *dlRectangle;
 
-#if DEBUG_COMPOSITE
-    DlObject *po = &(dlElement->structure.composite->object);
+    if(!displayInfo || !dlElement) return;
+    dlRectangle = dlElement->structure.rectangle;
 
-    print("executeDlRectangle: {%3d,%3d}{%3d,%3d} data=%x "
-      "STATIC_GRAPHIC=%s hidden=%s\n",
-      po->x,po->y,po->x+po->width,po->y+po->height,dlElement->data,
-      dlElement->updateType == STATIC_GRAPHIC?"True":"False",
-      dlElement->hidden?"True":"False");
-#endif
-  /* Don't do anyting if the element is hidden */
+  /* Don't do anything if the element is hidden */
     if(dlElement->hidden) return;
 
     if(displayInfo->traversalMode == DL_EXECUTE &&
@@ -101,181 +110,119 @@ void executeDlRectangle(DisplayInfo *displayInfo, DlElement *dlElement)
 
 	if(dlElement->data) {
 	    pr = (MedmRectangle *)dlElement->data;
+            pr->displayInfo = displayInfo;
 	} else {
-	    pr = (MedmRectangle *)malloc(sizeof(MedmRectangle));
-	    dlElement->updateType = DYNAMIC_GRAPHIC;
-	    dlElement->data = (void *)pr;
+	    pr = (MedmRectangle *)calloc(1, sizeof(MedmRectangle));
 	    if(pr == NULL) {
 		medmPrintf(1,"\nexecuteDlRectangle: Memory allocation error\n");
 		return;
 	    }
-	  /* Pre-initialize */
-	    pr->updateTask = NULL;
-	    pr->records = NULL;
+	    dlElement->data = (void *)pr;
+	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    pr->displayInfo = displayInfo;
 	    pr->dlElement = dlElement;
-
-	    pr->updateTask = updateTaskAddTask(displayInfo,
-	      &(dlRectangle->object),rectangleDraw,(XtPointer)pr);
-
-	    if(pr->updateTask == NULL) {
-		medmPrintf(1,"\nexecuteDlRectangle: Memory allocation error\n");
-	    } else {
-		updateTaskAddDestroyCb(pr->updateTask,rectangleDestroyCb);
-		updateTaskAddNameCb(pr->updateTask,rectangleGetRecord);
-	    }
 	    if(!isStaticDynamic(&dlRectangle->dynAttr, True)) {
 		pr->records = medmAllocateDynamicRecords(&dlRectangle->dynAttr,
-		  rectangleUpdateValueCb,NULL,(XtPointer)pr);
+		  rectangleUpdateValueCb, NULL, (XtPointer)pr);
 		calcPostfix(&dlRectangle->dynAttr);
 		setDynamicAttrMonitorFlags(&dlRectangle->dynAttr, pr->records);
 	    }
 	}
     } else {
-      /* Static */
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
 	dlElement->updateType = STATIC_GRAPHIC;
-	executeDlBasicAttribute(displayInfo,&(dlRectangle->attr));
-#if DEBUG_CREATE
-	{
-	    XGCValues gcValues;
-
-	    XGetGCValues(display, displayInfo->gc,
-	      GCForeground|GCClipXOrigin|GCClipYOrigin, &gcValues);
-	    print("executeDlRectangle: fg=%x x_origin=%d y_origin=%d\n",
-	      gcValues.foreground,
-	      gcValues.clip_x_origin,
-	      gcValues.clip_y_origin);
-	}
-#endif
-	if(dlRectangle->attr.fill == F_SOLID) {
-	    XFillRectangle(display,drawable,
-	      displayInfo->gc,
-	      dlRectangle->object.x,dlRectangle->object.y,
-	      dlRectangle->object.width,dlRectangle->object.height);
-	} else if(dlRectangle->attr.fill == F_OUTLINE) {
-	    unsigned int lineWidth = (dlRectangle->attr.width+1)/2;
-
-	    XDrawRectangle(display,drawable,
-	      displayInfo->gc,
-	      dlRectangle->object.x + lineWidth,
-	      dlRectangle->object.y + lineWidth,
-	      dlRectangle->object.width - 2*lineWidth,
-	      dlRectangle->object.height - 2*lineWidth);
-	}
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlRectangle(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
     hideDrawnElement(displayInfo, dlElement);
 }
 
-static void rectangleUpdateValueCb(XtPointer cd)
+static void rectangleDrawElement(DisplayInfo *displayInfo,
+                                 DlElement *dlElement, cairo_t *cr)
 {
-    MedmRectangle *pr = (MedmRectangle *)((Record *)cd)->clientData;
+    DlRectangle *dlRectangle;
+    MedmRectangle *pr;
+    Record *pRec;
+    Pixel color;
 
-#if DEBUG_COMPOSITE
-    DlObject *po = &(pr->dlElement->structure.composite->object);
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlRectangle = dlElement->structure.rectangle;
+    pr = (MedmRectangle *)dlElement->data;
 
-    print("rectangleUpdateValueCb: [%d,%d]\n",po->x,po->y);
-#endif
-    updateTaskMarkUpdate(pr->updateTask);
-}
-
-static void rectangleDraw(XtPointer cd)
-{
-    MedmRectangle *pr = (MedmRectangle *)cd;
-    Record *pRec = pr->records?pr->records[0]:NULL;
-    DisplayInfo *displayInfo = pr->updateTask->displayInfo;
-    XGCValues gcValues;
-    unsigned long gcValueMask;
-    Display *display = XtDisplay(pr->updateTask->displayInfo->drawingArea);
-    DlRectangle *dlRectangle = pr->dlElement->structure.rectangle;
-
-#if DEBUG_COMPOSITE
-    DlObject *po = &(pr->dlElement->structure.composite->object);
-
-    print("rectangleDraw: [%d,%d] value=%g\n",po->x,po->y,pRec->value);
-#endif
-
-    if(isConnected(pr->records)) {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	switch (dlRectangle->dynAttr.clr) {
-	case STATIC:
-	case DISCRETE:
-	    gcValues.foreground = displayInfo->colormap[dlRectangle->attr.clr];
-	    break;
-	case ALARM:
-	    gcValues.foreground = alarmColor(pRec->severity);
-	    break;
-	}
-	gcValues.line_width = dlRectangle->attr.width;
-	gcValues.line_style = ( (dlRectangle->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-
-      /* Draw depending on visibility */
-	if(calcVisibility(&dlRectangle->dynAttr, pr->records))
-	  drawRectangle(pr);
-	if(!pRec->readAccess) {
-	    drawBlackRectangle(pr->updateTask);
-	}
-    } else if(isStaticDynamic(&dlRectangle->dynAttr, True)) {
-      /* clr and vis are both static */
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = displayInfo->colormap[dlRectangle->attr.clr];
-	gcValues.line_width = dlRectangle->attr.width;
-	gcValues.line_style = ( (dlRectangle->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawRectangle(pr);
-    } else {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = WhitePixel(display,DefaultScreen(display));
-	gcValues.line_width = dlRectangle->attr.width;
-	gcValues.line_style = ((dlRectangle->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawRectangle(pr);
+    if(pr && pr->records) {
+        pRec = pr->records[0];
+        if(isConnected(pr->records)) {
+            switch(dlRectangle->dynAttr.clr) {
+            case ALARM:
+                color = pRec ? alarmColor(pRec->severity) : MEDM_RGB(255,0,0);
+                break;
+            case STATIC:
+            case DISCRETE:
+            default:
+                color = displayInfo->colormap ?
+                    displayInfo->colormap[dlRectangle->attr.clr] :
+                    MEDM_RGB(0,0,0);
+                break;
+            }
+            if(calcVisibility(&dlRectangle->dynAttr, pr->records)) {
+                drawRectangleShape(cr, dlRectangle, color);
+            }
+            if(pRec && !pRec->readAccess) {
+                cairo_set_source_rgb(cr, 0, 0, 0);
+                cairo_rectangle(cr,
+                    dlRectangle->object.x, dlRectangle->object.y,
+                    dlRectangle->object.width, dlRectangle->object.height);
+                cairo_fill(cr);
+            }
+        } else if(isStaticDynamic(&dlRectangle->dynAttr, True)) {
+            color = displayInfo->colormap ?
+                displayInfo->colormap[dlRectangle->attr.clr] :
+                MEDM_RGB(0,0,0);
+            drawRectangleShape(cr, dlRectangle, color);
+        } else {
+            drawRectangleShape(cr, dlRectangle, MEDM_RGB(255,255,255));
+        }
+        return;
     }
+
+    /* Static graphic */
+    color = displayInfo->colormap ?
+        displayInfo->colormap[dlRectangle->attr.clr] :
+        MEDM_RGB(0,0,0);
+    drawRectangleShape(cr, dlRectangle, color);
 }
 
-static void rectangleDestroyCb(XtPointer cd)
+static void rectangleCleanup(DlElement *dlElement)
 {
-    MedmRectangle *pr = (MedmRectangle *)cd;
+    MedmRectangle *pr;
 
+    if(!dlElement) return;
+    pr = (MedmRectangle *)dlElement->data;
     if(pr) {
-	Record **records = pr->records;
-
-	if(records) {
+	if(pr->records) {
 	    int i;
-	    for(i=0; i < MAX_CALC_RECORDS; i++) {
-		if(records[i]) medmDestroyRecord(records[i]);
+	    for(i = 0; i < MAX_CALC_RECORDS; i++) {
+		if(pr->records[i]) medmDestroyRecord(pr->records[i]);
 	    }
-	    free((char *)records);
+	    free((char *)pr->records);
 	}
-	if(pr->dlElement) pr->dlElement->data = NULL;
+	dlElement->data = NULL;
 	free((char *)pr);
     }
-    return;
+    dlElement->widget = NULL;
 }
 
-static void rectangleGetRecord(XtPointer cd, Record **record, int *count)
+static void rectangleDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    MedmRectangle *pr = (MedmRectangle *)cd;
-    int i;
+    DlRectangle *dlRectangle;
 
-    *count = 0;
-    if(pr && pr->records) {
-	for(i=0; i < MAX_CALC_RECORDS; i++) {
-	    if(pr->records[i]) {
-		record[(*count)++] = pr->records[i];
-	    }
-	}
-    }
+    if(!dlElement) return;
+    dlRectangle = dlElement->structure.rectangle;
+    rectangleCleanup(dlElement);
+    free((char *)dlRectangle);
+    destroyDlElement(displayInfo, dlElement);
 }
 
 DlElement *createDlRectangle(DlElement *p)
@@ -339,10 +286,7 @@ DlElement *parseRectangle(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-void writeDlRectangle(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+void writeDlRectangle(FILE *stream, DlElement *dlElement, int level)
 {
     char indent[16];
     DlRectangle *dlRectangle = dlElement->structure.rectangle;

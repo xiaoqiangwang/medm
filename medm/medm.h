@@ -67,8 +67,8 @@
 extern "C" {
 #endif
 
-  /* X/Xt/Xm includes, globals */
-#include "xtParams.h"
+  /* GTK4/Cairo toolkit layer and legacy type compatibility */
+#include "medmGtk.h"
 
   /* WIN32 differences */
 #ifdef WIN32
@@ -97,12 +97,8 @@ extern "C" {
 # include <unistd.h>
 #endif /* #ifdef WIN32 */
 
-#ifdef MEDM_CDEV
-#include "medmCdev.h"
-#else
 #include "epicsVersion.h"
 #include "medmCA.h"
-#endif
 
 #ifdef VMS
 #include "medmVMS.h"
@@ -111,7 +107,6 @@ extern "C" {
 #include "siteSpecific.h"
 #include "medmWidget.h"
 #include "parse.h"
-#include "xgif.h"
 #include "utilPrint.h"
 #include "medmVersion.h"
 
@@ -140,6 +135,7 @@ extern "C" {
     typedef void(*medmSetGetProc)(ResourceBundle *, DlElement *);
 
 #include "proto.h"
+#include "medmUndo.h"
 
   /* pixmap names : must be accessible by program according to Motif rules:
 

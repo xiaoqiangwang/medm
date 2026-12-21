@@ -6,28 +6,21 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
+/*
+ * GTK4/Cairo implementations of MEDM Bar, Indicator (scale monitor) and
+ * Meter objects.  Geometry and value scaling follow the original Xc Motif
+ * widgets (xc/BarGraph.c, Indicator.c, Meter.c).
+ */
 
 #include "medm.h"
+#include "cvtFast.h"
 
-typedef struct _MedmIndicator {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
-    Record           *record;
-} MedmIndicator;
-
-static void indicatorUpdateValueCb(XtPointer cd);
-static void indicatorDraw(XtPointer cd);
-static void indicatorUpdateGraphicalInfoCb(XtPointer cd);
-static void indicatorDestroyCb(XtPointer cd);
-static void indicatorGetRecord(XtPointer, Record **, int *);
+/* ------------------------------------------------------------------ */
+/* Indicator (Scale Monitor)                                          */
+/* ------------------------------------------------------------------ */
+static void indicatorDrawElement(DisplayInfo *displayInfo,
+                                 DlElement *dlElement, cairo_t *cr);
+static void indicatorDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
 static void indicatorInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void indicatorSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void indicatorSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
@@ -36,7 +29,7 @@ static void indicatorGetValues(ResourceBundle *pRCB, DlElement *p);
 
 static DlDispatchTable indicatorDlDispatchTable = {
     createDlIndicator,
-    NULL,
+    indicatorDestroy,
     executeDlIndicator,
     hideDlIndicator,
     writeDlIndicator,
@@ -49,341 +42,257 @@ static DlDispatchTable indicatorDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    monitorCleanup,
+    indicatorDrawElement
+};
 
 void executeDlIndicator(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    Arg args[33];
-    int n;
-    int usedHeight, usedCharWidth, bestSize, preferredHeight;
-    Widget localWidget;
-    MedmIndicator *pi = NULL;
     DlIndicator *dlIndicator = dlElement->structure.indicator;
-
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
-
-    if(!dlElement->widget) {
-	if(displayInfo->traversalMode == DL_EXECUTE) {
-	    if(dlElement->data) {
-		pi = (MedmIndicator *)dlElement->data;
-	    } else {
-		pi = (MedmIndicator *)malloc(sizeof(MedmIndicator));
-		dlElement->data = (void *)pi;
-		if(pi == NULL) {
-		    medmPrintf(1,"\nexecuteDlIndicator: Memory allocation error\n");
-		    return;
-		}
-	      /* Pre-initialize */
-		pi->updateTask = NULL;
-		pi->record = NULL;
-		pi->dlElement = dlElement;
-
-		pi->updateTask = updateTaskAddTask(displayInfo,
-		  &(dlIndicator->object),
-		  indicatorDraw,
-		  (XtPointer)pi);
-
-		if(pi->updateTask == NULL) {
-		    medmPrintf(1,"\nexecuteDlIndicator: Memory allocation error\n");
-		} else {
-		    updateTaskAddDestroyCb(pi->updateTask,indicatorDestroyCb);
-		    updateTaskAddNameCb(pi->updateTask,indicatorGetRecord);
-		}
-		pi->record = medmAllocateRecord(dlIndicator->monitor.rdbk,
-		  indicatorUpdateValueCb,
-		  indicatorUpdateGraphicalInfoCb,
-		  (XtPointer) pi);
-		drawWhiteRectangle(pi->updateTask);
-	    }
-	}
-
-      /* Update the limits to reflect current src's */
-	updatePvLimits(&dlIndicator->limits);
-
-      /* From the indicator structure, we've got Indicator's specifics */
-	n = 0;
-	XtSetArg(args[n],XtNx,(Position)dlIndicator->object.x); n++;
-	XtSetArg(args[n],XtNy,(Position)dlIndicator->object.y); n++;
-	XtSetArg(args[n],XtNwidth,(Dimension)dlIndicator->object.width); n++;
-	XtSetArg(args[n],XtNheight,(Dimension)dlIndicator->object.height); n++;
-	XtSetArg(args[n],XcNdataType,XcFval); n++;
-      /* KE: Need to set these 3 values explicitly and not use the defaults
-       *  because the widget is an XcLval by default and the default
-       *  initializations are into XcVType.lval, possibly giving meaningless
-       *  numbers in XcVType.fval, which is what will be used for our XcFval
-       *  widget.  They still need to be set from the lval, however, because
-       *  they are XtArgVal's, which Xt typedef's as long (exc. Cray?)
-       *  See Intrinsic.h */
-	XtSetArg(args[n],XcNincrement,longFval(0.)); n++;     /* Not used */
-	XtSetArg(args[n],XcNlowerBound,longFval(dlIndicator->limits.lopr)); n++;
-	XtSetArg(args[n],XcNupperBound,longFval(dlIndicator->limits.hopr)); n++;
-	XtSetArg(args[n],XcNdecimals,(int)dlIndicator->limits.prec); n++;
-	switch (dlIndicator->label) {
-	case LABEL_NONE:
-	case NO_DECORATIONS:
-	    XtSetArg(args[n],XcNvalueVisible,FALSE); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case OUTLINE:
-	    XtSetArg(args[n],XcNvalueVisible,FALSE); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case LIMITS:
-	    XtSetArg(args[n],XcNvalueVisible,TRUE); n++;
-	    XtSetArg(args[n],XcNlabel," "); n++;
-	    break;
-	case CHANNEL:
-	    XtSetArg(args[n],XcNvalueVisible,TRUE); n++;
-	    XtSetArg(args[n],XcNlabel,dlIndicator->monitor.rdbk); n++;
-	    break;
-	}
-
-	switch (dlIndicator->direction) {
-	  /* Note that this is  "direction of increase" */
-	case DOWN:
-	  /* Override */
-	    medmPrintf(1,"\nexecuteDlIndicator: "
-	      "Direction=\"down\" is not supported for Scale Monitor\n");
-	  /* Fallthrough */
-	case UP:
-	    XtSetArg(args[n],XcNscaleSegments,
-	      (dlIndicator->object.width >INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	      XtSetArg(args[n],XcNorient,XcVert); n++;
-	      if(dlIndicator->label == LABEL_NONE ||
-		dlIndicator->label == NO_DECORATIONS) {
-		  XtSetArg(args[n],XcNscaleSegments,0); n++;
-	      }
-	      break;
-	case LEFT:
-	  /* Override */
-	    medmPrintf(1,"\nexecuteDlIndicator: "
-	      "Direction=\"left\" is not supported for Scale Monitor\n");
-	  /* Fallthrough */
-	case RIGHT:
-	    XtSetArg(args[n],XcNscaleSegments,
-	      (dlIndicator->object.height>INDICATOR_OKAY_SIZE ? 11 : 5)); n++;
-	      XtSetArg(args[n],XcNorient,XcHoriz); n++;
-	      if(dlIndicator->label == LABEL_NONE ||
-		dlIndicator->label == NO_DECORATIONS) {
-		  XtSetArg(args[n],XcNscaleSegments,0); n++;
-	      }
-	      break;
-	}
-#if 1
-	preferredHeight = dlIndicator->object.height/INDICATOR_FONT_DIVISOR;
-#else
-      /* ACM: Suggested change */
-      /* KE: Not a good idea */
-        switch(dlIndicator->direction) {
-	  case LEFT:
-	  case RIGHT:
-	    preferredHeight = dlIndicator->object.height/INDICATOR_FONT_DIVISOR;
-	    break;
-	  case DOWN:
-	  case UP:
-	    preferredHeight = dlIndicator->object.width/INDICATOR_FONT_DIVISOR;
-	    break;
-	}
-#endif
-	bestSize = dmGetBestFontWithInfo(fontTable,MAX_FONTS,NULL,
-	  preferredHeight,0,&usedHeight,&usedCharWidth,FALSE);
-	XtSetArg(args[n],XtNfont,fontTable[bestSize]); n++;
-
-	XtSetArg(args[n],XcNindicatorForeground,(Pixel)
-	  displayInfo->colormap[dlIndicator->monitor.clr]); n++;
-	XtSetArg(args[n],XcNindicatorBackground,(Pixel)
-	  displayInfo->colormap[dlIndicator->monitor.bclr]); n++;
-	XtSetArg(args[n],XtNbackground,(Pixel)
-	  displayInfo->colormap[dlIndicator->monitor.bclr]); n++;
-	XtSetArg(args[n],XcNcontrolBackground,(Pixel)
-	  displayInfo->colormap[dlIndicator->monitor.bclr]); n++;
-      /*
-       * add the pointer to the Channel structure as userData
-       *  to widget
-       */
-	XtSetArg(args[n],XcNuserData,(XtPointer)pi); n++;
-	localWidget = XtCreateWidget("indicator",
-	  xcIndicatorWidgetClass, displayInfo->drawingArea, args, n);
-	dlElement->widget = localWidget;
-
-	if(displayInfo->traversalMode == DL_EDIT) {
-	    addCommonHandlers(localWidget, displayInfo);
-	    XtManageChild(localWidget);
-	}
-    } else {
-	DlObject *po = &(dlElement->structure.indicator->object);
-	XtVaSetValues(dlElement->widget,
-#if 1
-	/* KE: This is probably not necessary, but not sure */
-	  XmNx, (Position)po->x,
-	  XmNy, (Position)po->y,
-	  XmNwidth, (Dimension)po->width,
-	  XmNheight, (Dimension)po->height,
-#endif
-	/* This is necessary for PV Limits */
-	  XcNlowerBound, longFval(dlIndicator->limits.lopr),
-	  XcNupperBound, longFval(dlIndicator->limits.hopr),
-	  XcNdecimals, (int)dlIndicator->limits.prec,
-	  NULL);
-    }
+    monitorExecute(displayInfo, dlElement, &dlIndicator->monitor,
+                   &dlIndicator->limits);
 }
 
 void hideDlIndicator(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void indicatorDraw(XtPointer cd) {
-    MedmIndicator *pi = (MedmIndicator *) cd;
-    Record *pr = pi->record;
-    DlElement *dlElement = pi->dlElement;
-    Widget widget= dlElement->widget;
-    DlIndicator *dlIndicator = dlElement->structure.indicator;
-    XcVType val;
+static void indicatorDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    monitorDestroy(displayInfo, dlElement, sizeof(DlIndicator));
+}
 
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
+/* Exact Xc Indicator Resize/Redisplay/Draw_display port. */
+static void indicatorDrawElement(DisplayInfo *displayInfo,
+                                 DlElement *dlElement, cairo_t *cr)
+{
+    DlIndicator *ind = dlElement->structure.indicator;
+    MedmMonitor *mm = (MedmMonitor *)dlElement->data;
+    DlObject *obj = &ind->object;
+    double value = 0.0;
+    Pixel fg, bg, featureFg;
+    Boolean valueVisible, isVert;
+    int W = (int)obj->width, H = (int)obj->height;
+    int faceX = 2, faceY = 2, faceW = W - 4, faceH = H - 4;
+    char upper[64], lower[64], valStr[64];
+    int fontIdx, ascent, descent, fontHeight;
+    int maxValWidth, minValWidth, maxWidth;
+    int boxX = 0, boxY = 0, boxW = 0, boxH = 0;
+    int lblX, lblY;
+    int indX, indY, indW, indH;
+    int sx1, sy1, sx2, sy2, segLen = 0;
+    int segX[24], segY[24];
+    int maxValX, maxValY, minValX, minValY;
+    const char *labelStr;
+    int numSeg, j;
+    const Pixel textFg = MEDM_RGB(0, 0, 0);
 
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-	    if(widget) {
-		addCommonHandlers(widget, pi->updateTask->displayInfo);
-		XtManageChild(widget);
-	    } else {
-		return;
-	    }
-	    val.fval = (float) pr->value;
-	    XcIndUpdateValue(widget,&val);
-	    switch (dlIndicator->clrmod) {
-	    case STATIC :
-	    case DISCRETE :
-		break;
-	    case ALARM :
-		pr->monitorSeverityChanged = True;
-		XcIndUpdateIndicatorForeground(widget,alarmColor(pr->severity));
-		break;
-	    }
-	} else {
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pi->updateTask);
-	}
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+
+    if(!mm) {
+        MedmMonitor tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.dlElement = dlElement;
+        tmp.monitor = &ind->monitor;
+        tmp.limits = &ind->limits;
+        monitorGetStatus(displayInfo, dlElement, &tmp, &value, &fg, &bg, cr);
+        bg = displayInfo->colormap ? displayInfo->colormap[ind->monitor.bclr] :
+             MEDM_RGB(187,187,187);
+        featureFg = displayInfo->colormap ?
+            displayInfo->colormap[ind->monitor.clr] : MEDM_RGB(0,0,0);
+        value = 0.0;
+        if(value < ind->limits.lopr) value = ind->limits.lopr;
+        if(value > ind->limits.hopr) value = ind->limits.hopr;
     } else {
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pi->updateTask);
-    }
-}
-
-static void indicatorUpdateValueCb(XtPointer cd) {
-    MedmIndicator *pi = (MedmIndicator *) ((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pi->updateTask);
-}
-
-static void indicatorUpdateGraphicalInfoCb(XtPointer cd) {
-    Record *pr = (Record *) cd;
-    MedmIndicator *pi = (MedmIndicator *) pr->clientData;
-    DlIndicator *dlIndicator = pi->dlElement->structure.indicator;
-    Widget widget = pi->dlElement->widget;
-    Pixel pixel;
-    XcVType hopr, lopr, val;
-    short precision = 0;
-    Arg args[4];
-    int nargs = 0;
-
-    switch (pr->dataType) {
-    case DBF_STRING :
-	medmPostMsg(1,"indicatorUpdateGraphicalInfoCb:\n"
-	  "  Illegal channel type for %s\n"
-	  "  Cannot attach Indicator\n",
-	  dlIndicator->monitor.rdbk);
-	return;
-    case DBF_ENUM :
-    case DBF_CHAR :
-    case DBF_INT :
-    case DBF_LONG :
-    case DBF_FLOAT :
-    case DBF_DOUBLE :
-	hopr.fval = (float)pr->hopr;
-	lopr.fval = (float)pr->lopr;
-	val.fval = (float)pr->value;
-	precision = pr->precision;
-	break;
-    default :
-	medmPostMsg(1,"indicatorUpdateGraphicalInfoCb:\n"
-	  "  Unknown channel type for %s\n"
-	  "  Cannot attach Indicator\n",
-	  dlIndicator->monitor.rdbk);
-        return;
-	break;
-    }
-    if((hopr.fval == 0.0) && (lopr.fval == 0.0)) {
-	hopr.fval += 1.0;
+        if(!monitorGetStatus(displayInfo, dlElement, mm, &value, &fg, &bg, cr))
+            return;
+        featureFg = fg;
     }
 
-    if(widget != NULL) {
-      /* Set foreground pixel according to alarm */
-	pixel = (dlIndicator->clrmod == ALARM) ?
-	  alarmColor(pr->severity) :
-	  pi->updateTask->displayInfo->colormap[dlIndicator->monitor.clr];
-	XtSetArg(args[nargs], XcNindicatorForeground, pixel); nargs++;
+    /* Xc monitor widgets are real children positioned at obj->x/y; the Cairo
+       canvas draws them in display coordinates via a local origin translate. */
+    cairo_save(cr);
+    cairo_translate(cr, obj->x, obj->y);
 
-      /* Set Channel and User limits (if apparently not set yet) */
-	dlIndicator->limits.loprChannel = lopr.fval;
-	if(dlIndicator->limits.loprSrc != PV_LIMITS_USER &&
-	  dlIndicator->limits.loprUser == LOPR_DEFAULT) {
-	    dlIndicator->limits.loprUser = lopr.fval;
-	}
-	dlIndicator->limits.hoprChannel = hopr.fval;
-	if(dlIndicator->limits.hoprSrc != PV_LIMITS_USER &&
-	  dlIndicator->limits.hoprUser == HOPR_DEFAULT) {
-	    dlIndicator->limits.hoprUser = hopr.fval;
-	}
-	dlIndicator->limits.precChannel = precision;
-	if(dlIndicator->limits.precSrc != PV_LIMITS_USER &&
-	  dlIndicator->limits.precUser == PREC_DEFAULT) {
-	    dlIndicator->limits.precUser = precision;
-	}
+    valueVisible = (ind->label == LIMITS || ind->label == CHANNEL) ?
+        True : False;
+    /* Original Scale Monitor maps DOWN->UP and LEFT->RIGHT. */
+    isVert = (ind->direction == UP || ind->direction == DOWN) ?
+        True : False;
+    labelStr = (ind->label == CHANNEL) ? ind->monitor.rdbk : "";
 
-      /* Set values in the widget if src is Channel */
-	if(dlIndicator->limits.loprSrc == PV_LIMITS_CHANNEL) {
-	    dlIndicator->limits.lopr = lopr.fval;
-	    XtSetArg(args[nargs], XcNlowerBound, lopr.lval); nargs++;
-	}
-	if(dlIndicator->limits.hoprSrc == PV_LIMITS_CHANNEL) {
-	    dlIndicator->limits.hopr = hopr.fval;
-	    XtSetArg(args[nargs], XcNupperBound, hopr.lval); nargs++;
-	}
-	if(dlIndicator->limits.precSrc == PV_LIMITS_CHANNEL) {
-	    dlIndicator->limits.prec = precision;
-	    XtSetArg(args[nargs], XcNdecimals, (int)precision); nargs++;
-	}
-	XtSetValues(widget, args, nargs);
-	XcIndUpdateValue(widget, &val);
+    fontIdx = monitorFontIndex(H / INDICATOR_FONT_DIVISOR);
+    ascent = medmFontAscent(fontIdx);
+    descent = medmFontDescent(fontIdx);
+    fontHeight = ascent;
+
+    monitorFormatValue(ind->limits.hopr, ind->limits.prec,
+                       upper, sizeof(upper));
+    monitorFormatValue(ind->limits.lopr, ind->limits.prec,
+                       lower, sizeof(lower));
+
+    numSeg = 0;
+    if(ind->label != LABEL_NONE && ind->label != NO_DECORATIONS) {
+        if(isVert)
+            numSeg = (obj->width > INDICATOR_OKAY_SIZE) ? 11 : 5;
+        else
+            numSeg = (obj->height > INDICATOR_OKAY_SIZE) ? 11 : 5;
     }
-}
 
-static void indicatorDestroyCb(XtPointer cd) {
-    MedmIndicator *pi = (MedmIndicator *) cd;
-    if(pi) {
-	medmDestroyRecord(pi->record);
-	if(pi->dlElement) pi->dlElement->data = NULL;
-	free((char *)pi);
+    maxValWidth = medmTextWidth(fontIdx, upper);
+    minValWidth = medmTextWidth(fontIdx, lower);
+    maxWidth = MAX(minValWidth, maxValWidth) + 4;
+    if(numSeg == 0) maxWidth = faceW - 4;
+
+    if(valueVisible) {
+        boxX = W / 2 - maxWidth / 2;
+        if(isVert)
+            boxY = H - fontHeight - 3 * 2;
+        else
+            boxY = H - fontHeight - 2 * 2 - 2;
+        boxW = maxWidth;
+        boxH = fontHeight;
+    } else {
+        boxX = 0;
+        boxY = H - 4;
+        boxW = boxH = 0;
     }
-    return;
-}
 
-static void indicatorGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmIndicator *pi = (MedmIndicator *) cd;
-    *count = 1;
-    record[0] = pi->record;
+    if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+        lblX = W / 2 - medmTextWidth(fontIdx, labelStr) / 2;
+        lblY = faceY + ascent + 1;
+    } else {
+        lblX = faceX;
+        lblY = faceY;
+    }
+
+    if(isVert) {
+        indX = faceX + (numSeg > 0 ? maxWidth + faceW / 32 : 0) + 4;
+        indY = lblY + descent + 4;
+        indW = MAX(0, faceW - indX - 2);
+        indH = boxY - indY - (valueVisible ? fontHeight - descent : 4);
+    } else {
+        indX = faceX + faceW / 16 + 2;
+        indY = lblY + (numSeg > 0 ? fontHeight / 2 + faceH / 8 + 1 : 0) + 4;
+        indW = (9 * faceW) / 10 - 4;
+        indH = MAX(1, boxY - indY - (valueVisible ? fontHeight : 0) - 2);
+    }
+    if(indW < 0) indW = 0;
+
+    if(isVert) {
+        sx1 = indX - 2 - faceW / 32;
+        sy1 = indY;
+        sx2 = sx1;
+        sy2 = indY + indH;
+    } else {
+        sx1 = indX;
+        sy1 = indY - 2 - faceH / 32;
+        sx2 = indX + indW;
+        sy2 = sy1;
+    }
+
+    if(numSeg > 0) {
+        int spacing;
+        if(isVert) {
+            segLen = faceW / 16;
+            spacing = indH / (numSeg + 1);
+            for(j = 0; j < numSeg; j++) {
+                segX[j] = sx1 - segLen;
+                segY[j] = sy1 + (j + 1) * spacing;
+            }
+        } else {
+            segLen = faceH / 16;
+            spacing = indW / (numSeg + 1);
+            for(j = 0; j < numSeg; j++) {
+                segX[j] = sx1 + (j + 1) * spacing;
+                segY[j] = sy1 - segLen;
+            }
+        }
+    }
+
+    if(isVert) {
+        int fontCenter = ((ascent + descent) / 2) - descent;
+        maxValX = MAX(2, sx2 - maxValWidth);
+        maxValY = sy1 + fontCenter;
+        minValX = MAX(2, sx2 - minValWidth);
+        minValY = sy2 + fontCenter;
+    } else {
+        maxValX = MIN(faceW + 2 - maxValWidth, sx2 - maxValWidth / 2);
+        maxValY = minValY = sy1 - segLen - 1;
+        minValX = MAX(2, sx1 - minValWidth / 2);
+    }
+
+    /* Redisplay */
+    medmDrawBevel(cr, 0, 0, W, H, True, bg);
+    cairo_save(cr);
+    cairo_rectangle(cr, faceX, faceY, faceW, faceH);
+    cairo_clip(cr);
+    if(labelStr && labelStr[0] && strcmp(labelStr, " ") != 0) {
+        medmDrawText(cr, fontIdx, lblX, lblY, labelStr, textFg);
+    }
+    if(numSeg > 0) {
+        if(isVert) {
+            monitorVLine(cr, sx1, sy1, sy2, textFg);
+        } else {
+            monitorHLine(cr, sx1, sx2, sy1, textFg);
+            monitorVLine(cr, sx1, sy1 - segLen, sy1, textFg);
+            monitorVLine(cr, sx2, sy2 - segLen, sy2, textFg);
+        }
+        for(j = 0; j < numSeg; j++) {
+            if(isVert)
+                monitorHLine(cr, segX[j], sx1, segY[j], textFg);
+            else
+                monitorVLine(cr, segX[j], segY[j], sy1, textFg);
+        }
+        medmDrawText(cr, fontIdx, maxValX, maxValY, upper, textFg);
+        medmDrawText(cr, fontIdx, minValX, minValY, lower, textFg);
+    }
+    cairo_restore(cr);
+
+    medmDrawBevel(cr, indX - 2, indY - 2, indW + 4, indH + 4, False, bg);
+    if(valueVisible) {
+        medmDrawBevel(cr, boxX - 2, boxY - 2, boxW + 4, boxH + 4,
+                      False, bg);
+    }
+
+    /* Draw_display */
+    monitorFillRect(cr, indX, indY, indW, indH, bg);
+    {
+        int range = isVert ? indH : indW;
+        float valf = (float)value;
+        float lof = (float)ind->limits.lopr;
+        float hif = (float)ind->limits.hopr;
+        float dim = monitorCorrelateF(valf - lof, hif - lof, (float)range);
+        int indicatorSize = isVert ? MAX(5, indH / 10) : MAX(5, indW / 10);
+        int pts[4][2];
+        if((int)dim < 1) dim = 1.0f;
+        if(isVert) {
+            pts[0][0] = indX;
+            pts[0][1] = indY + indH - (int)dim;
+            pts[1][0] = pts[0][0] + indW / 2;
+            pts[1][1] = pts[0][1] - indicatorSize / 2;
+            pts[2][0] = pts[1][0] + (pts[1][0] - pts[0][0]);
+            pts[2][1] = pts[0][1];
+            pts[3][0] = pts[1][0];
+            pts[3][1] = pts[0][1] + (pts[0][1] - pts[1][1]);
+        } else {
+            pts[0][0] = indX + (int)dim - indicatorSize / 2 - 1;
+            pts[0][1] = indY + indH / 2;
+            pts[1][0] = pts[0][0] + indicatorSize / 2;
+            pts[1][1] = pts[0][1] - indH / 2;
+            pts[2][0] = pts[1][0] + (pts[1][0] - pts[0][0]);
+            pts[2][1] = pts[0][1];
+            pts[3][0] = pts[1][0];
+            pts[3][1] = pts[0][1] + (pts[0][1] - pts[1][1]);
+        }
+        monitorFillPolygon(cr, pts, 4, indX, indY, indW, indH, featureFg);
+    }
+    if(valueVisible) {
+        monitorFormatValue(value, ind->limits.prec, valStr, sizeof(valStr));
+        monitorDrawValueText(cr, fontIdx, boxX, boxY, boxW, boxH, valStr);
+    }
+    cairo_restore(cr);
 }
 
 DlElement *createDlIndicator(DlElement *p)
@@ -409,7 +318,6 @@ DlElement *createDlIndicator(DlElement *p)
       &indicatorDlDispatchTable))) {
 	free(dlIndicator);
     }
-
     return(dlElement);
 }
 
@@ -481,10 +389,8 @@ DlElement *parseIndicator(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-void writeDlIndicator( FILE *stream, DlElement *dlElement, int level) {
-/****************************************************************************
- * Write DL Indicator                                                       *
- ****************************************************************************/
+void writeDlIndicator(FILE *stream, DlElement *dlElement, int level)
+{
     int i;
     char indent[16];
     DlIndicator *dlIndicator = dlElement->structure.indicator;
@@ -514,7 +420,8 @@ void writeDlIndicator( FILE *stream, DlElement *dlElement, int level) {
     fprintf(stream,"\n%s}",indent);
 }
 
-static void indicatorInheritValues(ResourceBundle *pRCB, DlElement *p) {
+static void indicatorInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlIndicator *dlIndicator = p->structure.indicator;
     medmGetValues(pRCB,
       RDBK_RC,       &(dlIndicator->monitor.rdbk),
@@ -530,12 +437,12 @@ static void indicatorInheritValues(ResourceBundle *pRCB, DlElement *p) {
 static void indicatorGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
 {
     DlIndicator *dlIndicator = pE->structure.indicator;
-
     *(ppL) = &(dlIndicator->limits);
     *(pN) = dlIndicator->monitor.rdbk;
 }
 
-static void indicatorGetValues(ResourceBundle *pRCB, DlElement *p) {
+static void indicatorGetValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlIndicator *dlIndicator = p->structure.indicator;
     medmGetValues(pRCB,
       X_RC,          &(dlIndicator->object.x),
@@ -555,15 +462,12 @@ static void indicatorGetValues(ResourceBundle *pRCB, DlElement *p) {
 static void indicatorSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlIndicator *dlIndicator = p->structure.indicator;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlIndicator->monitor.bclr),
-      -1);
+    medmGetValues(pRCB, BCLR_RC, &(dlIndicator->monitor.bclr), -1);
 }
 
 static void indicatorSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlIndicator *dlIndicator = p->structure.indicator;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlIndicator->monitor.clr),
-      -1);
+    medmGetValues(pRCB, CLR_RC, &(dlIndicator->monitor.clr), -1);
 }
+

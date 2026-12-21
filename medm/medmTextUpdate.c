@@ -15,40 +15,30 @@
  *****************************************************************************
 */
 
-#define DEBUG_SHORT 0
-#define DEBUG_UPDATE 0
-
 #include "medm.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-#include <cvtFast.h>
-#ifdef __cplusplus
-	   }
-#endif
+#include "cvtFast.h"
 
 typedef struct _MedmTextUpdate {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+    DlElement        *dlElement;
     Record           *record;
-    int              fontIndex;
+    DisplayInfo      *displayInfo;
 } MedmTextUpdate;
 
 static void textUpdateUpdateValueCb(XtPointer cd);
-static void textUpdateDraw(XtPointer cd);
 static void textUpdateUpdateGraphicalInfoCb(XtPointer cd);
-static void textUpdateDestroyCb(XtPointer cd);
-static void textUpdateGetRecord(XtPointer, Record **, int *);
+static void textUpdateDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void textUpdateCleanup(DlElement *dlElement);
+static void textUpdateGetLimits(DlElement *pE, DlLimits **ppL, char **pN);
 static void textUpdateInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void textUpdateSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void textUpdateSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void textUpdateGetLimits(DlElement *pE, DlLimits **ppL, char **pN);
 static void textUpdateGetValues(ResourceBundle *pRCB, DlElement *p);
+static void textUpdateDrawElement(DisplayInfo *displayInfo,
+                                  DlElement *dlElement, cairo_t *cr);
 
 static DlDispatchTable textUpdateDlDispatchTable = {
     createDlTextUpdate,
-    NULL,
+    textUpdateDestroy,
     executeDlTextUpdate,
     hideDlTextUpdate,
     writeDlTextUpdate,
@@ -61,432 +51,84 @@ static DlDispatchTable textUpdateDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    textUpdateCleanup,
+    textUpdateDrawElement
+};
 
 void executeDlTextUpdate(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    int usedHeight, usedWidth;
-    int localFontIndex;
-    size_t nChars;
-    DlTextUpdate *dlTextUpdate = dlElement->structure.textUpdate;
+    DlTextUpdate *dlTextUpdate;
 
-#if DEBUG_UPDATE
-    print("executeDlTextUpdate:\n");
-#endif
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
+    dlTextUpdate = dlElement->structure.textUpdate;
     if(dlElement->hidden) return;
 
-  /* Update the limits to reflect current src's */
     updatePvLimits(&dlTextUpdate->limits);
 
     if(displayInfo->traversalMode == DL_EXECUTE) {
 	MedmTextUpdate *ptu;
 
 	if(dlElement->data) {
-	  /* Necessary for PV Limits, Cannot use textUpdateDraw since
-             it is drawn on the pixmap, unlike widgets */
 	    ptu = (MedmTextUpdate *)dlElement->data;
+	    ptu->displayInfo = displayInfo;
 	} else {
-	    ptu = (MedmTextUpdate *)malloc(sizeof(MedmTextUpdate));
-	    dlElement->updateType = DYNAMIC_GRAPHIC;
-	    dlElement->data = (void *)ptu;
+	    ptu = (MedmTextUpdate *)calloc(1, sizeof(MedmTextUpdate));
 	    if(ptu == NULL) {
 		medmPrintf(1,"\nexecuteDlTextUpdate: Memory allocation error\n");
 		return;
 	    }
-	  /* Pre-initialize */
-	    ptu->updateTask = NULL;
-	    ptu->record = NULL;
+	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    dlElement->data = (void *)ptu;
 	    ptu->dlElement = dlElement;
-
-	    ptu->updateTask = updateTaskAddTask(displayInfo,
-	      &(dlTextUpdate->object),
-	      textUpdateDraw,
-	      (XtPointer)ptu);
-
-	    if(ptu->updateTask == NULL) {
-		medmPrintf(1,"\nexecuteDlTextUpdate: Memory allocation error\n");
-	    } else {
-		updateTaskAddDestroyCb(ptu->updateTask,textUpdateDestroyCb);
-		updateTaskAddNameCb(ptu->updateTask,textUpdateGetRecord);
-	    }
+	    ptu->displayInfo = displayInfo;
 	    ptu->record = medmAllocateRecord(dlTextUpdate->monitor.rdbk,
 	      textUpdateUpdateValueCb,
 	      textUpdateUpdateGraphicalInfoCb,
 	      (XtPointer) ptu);
-
-	    ptu->fontIndex = dmGetBestFontWithInfo(fontTable,
-	      MAX_FONTS,DUMMY_TEXT_FIELD,
-	      dlTextUpdate->object.height, dlTextUpdate->object.width,
-	      &usedHeight, &usedWidth, FALSE);        /* don't use width */
-
-	    drawWhiteRectangle(ptu->updateTask);
 	}
     } else {
-      /* Static */
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-	Pixmap pixmap;
-	GC gc;
-
 	dlElement->updateType = STATIC_GRAPHIC;
-
-      /* Create a GC and pixmap to take care of clipping to the
-	 size of the text update */
-	gc = XCreateGC(display, rootWindow, 0, NULL);
-      /* Eliminate events that we do not handle anyway */
-	XSetGraphicsExposures(display, gc, False);
-	pixmap = XCreatePixmap(display, RootWindow(display,screenNum),
-	  dlTextUpdate->object.width, dlTextUpdate->object.height,
-	  DefaultDepth(display,screenNum));
-
-      /* Fill it with the background color */
-	XSetForeground(display, gc,
-	  displayInfo->colormap[dlTextUpdate->monitor.bclr]);
-	XFillRectangle(display, pixmap, gc, 0, 0,
-	  dlTextUpdate->object.width, dlTextUpdate->object.height);
-
-	XSetForeground(display,gc,
-	  displayInfo->colormap[dlTextUpdate->monitor.clr]);
-	XSetBackground(display,gc,
-	  displayInfo->colormap[dlTextUpdate->monitor.bclr]);
-	nChars = strlen(dlTextUpdate->monitor.rdbk);
-	localFontIndex = dmGetBestFontWithInfo(fontTable,
-	  MAX_FONTS,dlTextUpdate->monitor.rdbk,
-	  dlTextUpdate->object.height, dlTextUpdate->object.width,
-	  &usedHeight, &usedWidth, FALSE);	/* don't use width */
-	usedWidth = XTextWidth(fontTable[localFontIndex],dlTextUpdate->monitor.rdbk,
-	  nChars);
-
-	XSetFont(display,gc,fontTable[localFontIndex]->fid);
-	switch(dlTextUpdate->align) {
-	case HORIZ_LEFT:
-	    XDrawString(display, pixmap, gc,
-	      0,
-	      fontTable[localFontIndex]->ascent, dlTextUpdate->monitor.rdbk,
-	      strlen(dlTextUpdate->monitor.rdbk));
-	    break;
-	case HORIZ_CENTER:
-	    XDrawString(display, pixmap, gc,
-	      (dlTextUpdate->object.width - usedWidth)/2,
-	      fontTable[localFontIndex]->ascent, dlTextUpdate->monitor.rdbk,
-	      strlen(dlTextUpdate->monitor.rdbk));
-	    break;
-	case HORIZ_RIGHT:
-	    XDrawString(display, pixmap, gc,
-	      dlTextUpdate->object.width - usedWidth,
-	      fontTable[localFontIndex]->ascent, dlTextUpdate->monitor.rdbk,
-	      strlen(dlTextUpdate->monitor.rdbk));
-	    break;
-	}
-
-      /* Copy the pixmap to the drawing area and the
-         drawingAreaPixmap, utilizing any clipping. */
-	XCopyArea(display, pixmap, drawable, displayInfo->gc,
-	  0, 0, dlTextUpdate->object.width, dlTextUpdate->object.height,
-	  dlTextUpdate->object.x, dlTextUpdate->object.y);
-	XFreePixmap(display, pixmap);
-	XFreeGC(display, gc);
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlTextUpdate(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
     hideDrawnElement(displayInfo, dlElement);
-}
-
-static void textUpdateDestroyCb(XtPointer cd)
-{
-    MedmTextUpdate *ptu = (MedmTextUpdate *) cd;
-    if(ptu) {
-	medmDestroyRecord(ptu->record);
-	if(ptu->dlElement) ptu->dlElement->data = NULL;
-	free((char *)ptu);
-    }
-    return;
 }
 
 static void textUpdateUpdateValueCb(XtPointer cd)
 {
     Record *pR = (Record *)cd;
     MedmTextUpdate *ptu = (MedmTextUpdate *)pR->clientData;
-
-    updateTaskMarkUpdate(ptu->updateTask);
-}
-
-static void textUpdateDraw(XtPointer cd)
-{
-    MedmTextUpdate *ptu = (MedmTextUpdate *) cd;
-    Record *pR = (Record *)ptu->record;
-    DlTextUpdate *dlTextUpdate = ptu->dlElement->structure.textUpdate;
-    DisplayInfo *displayInfo = ptu->updateTask->displayInfo;
-    Display *display = XtDisplay(displayInfo->drawingArea);
-    char textField[MAX_TOKEN_LENGTH];
-    int i;
-    Pixmap pixmap;
-    GC gc;
-    Boolean isNumber = 0;
-    double value = 0.0;
-    short precision = 0;
-    int textWidth = 0;
-    int strLen = 0;
-    int status;
-
-#if DEBUG_UPDATE
-    print("textUpdateDraw:\n");
-#endif
-    if(pR && pR->connected) {
-      /* KE: Can be connected without graphical info or value yet */
-	if(pR->readAccess) {
-	    textField[0] = '\0';
-	    switch (pR->dataType) {
-	    case DBF_STRING:
-		if(pR->array) {
-		    strncpy(textField,(char *)pR->array, MAX_TEXT_UPDATE_WIDTH-1);
-		    textField[MAX_TEXT_UPDATE_WIDTH-1] = '\0';
-		}
-		isNumber = False;
-		break;
-	    case DBF_ENUM:
-		if(pR->precision >= 0 && pR->hopr+1 > 0) {
-		    i = (int) pR->value;
-		    if(i >= 0 && i < (int) pR->hopr+1){
-			strncpy(textField,pR->stateStrings[i], MAX_TEXT_UPDATE_WIDTH-1);
-			textField[MAX_TEXT_UPDATE_WIDTH-1] = '\0';
-		    } else {
-			textField[0] = ' '; textField[1] = '\0';
-		    }
-		    isNumber = False;
-		} else {
-		    value = pR->value;
-		    isNumber = True;
-		}
-		break;
-	    case DBF_CHAR:
-		if(dlTextUpdate->format == STRING) {
-		    if(pR->array) {
-			strncpy(textField,pR->array,
-			  MIN(pR->elementCount,(MAX_TOKEN_LENGTH-1)));
-			textField[MAX_TOKEN_LENGTH-1] = '\0';
-		    }
-		    isNumber = False;
-		    break;
-		}
-	    case DBF_INT:
-	    case DBF_LONG:
-	    case DBF_FLOAT:
-	    case DBF_DOUBLE:
-		value = pR->value;
-		precision = dlTextUpdate->limits.prec;
-		isNumber = True;
-		break;
-	    default:
-		medmPostMsg(1,"textUpdateUpdateValueCb:\n"
-		  "  Unknown channel type for %s\n"
-		  "  Cannot attach TextUpdate\n",
-		  dlTextUpdate->monitor.rdbk);
-		break;
-	    }
-	  /* KE: Value can be received before the graphical info
-	   *   Set precision to 0 if it is still -1 from initialization */
-	    if(precision < 0) precision = 0;
-	  /* Convert bad values of precision to high precision */
-	    if(precision > 17) precision = 17;
-
-	  /* Do the value */
-	    if(isNumber) {
-		switch (dlTextUpdate->format) {
-		case STRING:
-		    cvtDoubleToString(value,textField,precision);
-		    break;
-		case MEDM_DECIMAL:
-		    cvtDoubleToString(value,textField,precision);
-#if 0
-		  /* KE: Don't do this, it can overflow the stack for large numbers */
-		  /* Could be an exponential */
-		    if(strchr(textField,'e')) {
-			localCvtDoubleToString((double)value,textField,precision);
-		    }
-#endif
-		    break;
-		case EXPONENTIAL:
-#if 0
-		    cvtDoubleToExpString(value,textField,precision);
-#endif
-		  /* KE: This is different from textEntryDRAW/valueToString */
-		    sprintf(textField,"%.*e",precision,value);
-		    break;
-		case ENGR_NOTATION:
-		    localCvtDoubleToExpNotationString(value,textField,precision);
-		    break;
-		case COMPACT:
-		    cvtDoubleToCompactString(value,textField,precision);
-		    break;
-		case TRUNCATED:
-		    cvtLongToString((long)value,textField);
-		    break;
-		case HEXADECIMAL:
-		    localCvtLongToHexString((long)value, textField);
-		    break;
-		case SEXAGESIMAL:
-  		    medmLocalCvtDoubleToSexaStr(value,textField,precision,
-		      0.0, 0.0, &status);
-		    break;
-                case SEXAGESIMAL_HMS:
-                    medmLocalCvtDoubleToSexaStr(value*12.0/M_PI,textField,precision,
-		      0.0,0.0,&status);
-                    break;
-                case SEXAGESIMAL_DMS:
-                    medmLocalCvtDoubleToSexaStr(value*180.0/M_PI,textField,precision,
-		      0.0,0.0,&status);
-                    break;
-		case OCTAL:
-		    cvtLongToOctalString((long)value, textField);
-		    break;
-		default:
-		    medmPostMsg(1,"textUpdateUpdateValueCb:\n"
-		      "  Unknown channel type for %s\n"
-		      "  Cannot attach TextUpdate\n",
-		      dlTextUpdate->monitor.rdbk);
-		    break;
-		}
-	    }
-
-#if DEBUG_SHORT
-	    print("textUpdateDraw: pR->name=%s pR->dataType=%d(%s)\n"
-	      "  pR->value=%g  textField=|%s|\n",
-	      pR->name,pR->dataType,dbf_type_to_text(pR->dataType),
-	      pR->value,textField);
-	    print("short=%d int=%d long=%d\n",sizeof(short),sizeof(int),
-	      sizeof(long));
-#endif
-
-	  /* Create a GC and pixmap to take care of clipping to the
-             size of the text update */
-	    gc = XCreateGC(display, rootWindow, 0, NULL);
-	  /* Eliminate events that we do not handle anyway */
-	    XSetGraphicsExposures(display, gc, False);
-	    pixmap = XCreatePixmap(display, RootWindow(display,screenNum),
-	      dlTextUpdate->object.width, dlTextUpdate->object.height,
-	      DefaultDepth(display,screenNum));
-	  /* Fill it with the background color */
-	    XSetForeground(display, gc,
-	      displayInfo->colormap[dlTextUpdate->monitor.bclr]);
-	    XFillRectangle(display, pixmap, gc, 0, 0,
-	      dlTextUpdate->object.width, dlTextUpdate->object.height);
-
-	  /* Calculate the foreground color */
-	    switch (dlTextUpdate->clrmod) {
-	    case STATIC:
-	    case DISCRETE:
-		XSetForeground(display, gc,
-		  displayInfo->colormap[dlTextUpdate->monitor.clr]);
-		break;
-	    case ALARM:
-		pR->monitorSeverityChanged = True;
-		XSetForeground(display, gc, alarmColor(pR->severity));
-		break;
-	    }
-	    XSetBackground(display, gc,
-	      displayInfo->colormap[dlTextUpdate->monitor.bclr]);
-
-	    i = ptu->fontIndex;
-	    strLen = strlen(textField);
-	    textWidth = XTextWidth(fontTable[i],textField,strLen);
-
-	  /* for compatibility reason, only the HORIZ_CENTER and
-	   * HORIZ_RIGHT will recalculate the font size if the number does
-	   * not fit. */
-	    if((int)dlTextUpdate->object.width  < textWidth) {
-		switch(dlTextUpdate->align) {
-		case HORIZ_CENTER:
-		case HORIZ_RIGHT:
-		    while(i > 0) {
-			i--;
-			textWidth = XTextWidth(fontTable[i],textField,strLen);
-			if((int)dlTextUpdate->object.width > textWidth) break;
-		    }
-		    break;
-		default:
-		    break;
-		}
-	    }
-
-	  /* Draw the text */
-	    {
-	      /* KE: y is the same for all and there are only three
-                 distinct cases */
-		int x = 0, y = 0;
-
-		XSetFont(display, gc, fontTable[i]->fid);
-		switch (dlTextUpdate->align) {
-		case HORIZ_LEFT:
-		    x = 0;
-		    y = fontTable[i]->ascent;
-		    break;
-		case HORIZ_CENTER:
-		    x = (dlTextUpdate->object.width - textWidth)/2;
-		    y = fontTable[i]->ascent;
-		    break;
-		case HORIZ_RIGHT:
-		    x = dlTextUpdate->object.width - textWidth;
-		    y = fontTable[i]->ascent;
-		    break;
-		}
-
-	      /* Draw the string */
-		XDrawString(display, pixmap, gc, x, y,
-		  textField, strLen);
-
-	      /* Copy the pixmap to the drawing area and the
-                 drawingAreaPixmap, utilizing any clipping. */
-		XCopyArea(display, pixmap,
-		  displayInfo->updatePixmap,
-		  displayInfo->gc, 0, 0,
-		  dlTextUpdate->object.width, dlTextUpdate->object.height,
-		  dlTextUpdate->object.x, dlTextUpdate->object.y);
-		XFreePixmap(display, pixmap);
-		XFreeGC(display, gc);
-	    }
-	} else {
-	  /* No read access */
-	    drawBlackRectangle(ptu->updateTask);
-	}
-    } else {
-      /* no connection or disconnected */
-	drawWhiteRectangle(ptu->updateTask);
-    }
+    if(ptu && ptu->displayInfo) medmRequestRedraw(ptu->displayInfo);
 }
 
 static void textUpdateUpdateGraphicalInfoCb(XtPointer cd)
 {
-    Record *pR = (Record *) cd;
-    MedmTextUpdate *ptu = (MedmTextUpdate *) pR->clientData;
-    DlTextUpdate *dlTextUpdate = ptu->dlElement->structure.textUpdate;
-    XcVType hopr, lopr;
-    //XcVType val;
+    Record *pR = (Record *)cd;
+    MedmTextUpdate *ptu = (MedmTextUpdate *)pR->clientData;
+    DlTextUpdate *dlTextUpdate;
+    double hopr, lopr;
     short precision;
 
+    if(!ptu || !ptu->dlElement) return;
+    dlTextUpdate = ptu->dlElement->structure.textUpdate;
 
-  /* Get values from the record  and adjust them */
-    hopr.fval = (float) pR->hopr;
-    lopr.fval = (float) pR->lopr;
-    //val.fval = (float) pR->value;
-    if((hopr.fval == 0.0) && (lopr.fval == 0.0)) {
-	hopr.fval += 1.0;
+    hopr = pR->hopr;
+    lopr = pR->lopr;
+    if((hopr == 0.0) && (lopr == 0.0)) {
+	hopr += 1.0;
     }
     precision = pR->precision;
     if(precision < 0) precision = 0;
     if(precision > 17) precision = 17;
 
-  /* Set lopr and hopr to channel - they aren't used by the TextUpdate */
-    dlTextUpdate->limits.lopr = lopr.fval;
-    dlTextUpdate->limits.loprChannel = lopr.fval;
-    dlTextUpdate->limits.hopr = hopr.fval;
-    dlTextUpdate->limits.hoprChannel = hopr.fval;
+    dlTextUpdate->limits.lopr = lopr;
+    dlTextUpdate->limits.loprChannel = lopr;
+    dlTextUpdate->limits.hopr = hopr;
+    dlTextUpdate->limits.hoprChannel = hopr;
 
-  /* Set Channel and User limits for prec (if apparently not set yet) */
     dlTextUpdate->limits.precChannel = precision;
     if(dlTextUpdate->limits.precSrc != PV_LIMITS_USER &&
       dlTextUpdate->limits.precUser == PREC_DEFAULT) {
@@ -495,13 +137,261 @@ static void textUpdateUpdateGraphicalInfoCb(XtPointer cd)
     if(dlTextUpdate->limits.precSrc == PV_LIMITS_CHANNEL) {
 	dlTextUpdate->limits.prec = precision;
     }
+    if(ptu->displayInfo) medmRequestRedraw(ptu->displayInfo);
 }
 
-static void textUpdateGetRecord(XtPointer cd, Record **record, int *count)
+static void textUpdateCleanup(DlElement *dlElement)
 {
-      MedmTextUpdate *pa = (MedmTextUpdate *) cd;
-    *count = 1;
-    record[0] = pa->record;
+    MedmTextUpdate *ptu;
+
+    if(!dlElement) return;
+    ptu = (MedmTextUpdate *)dlElement->data;
+    if(ptu) {
+	if(ptu->record) medmDestroyRecord(ptu->record);
+	dlElement->data = NULL;
+	free((char *)ptu);
+    }
+    dlElement->widget = NULL;
+}
+
+static void textUpdateDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlTextUpdate *dlTextUpdate;
+
+    if(!dlElement) return;
+    dlTextUpdate = dlElement->structure.textUpdate;
+    textUpdateCleanup(dlElement);
+    free((char *)dlTextUpdate);
+    destroyDlElement(displayInfo, dlElement);
+}
+
+static void textUpdateFormatValue(Record *pR, DlTextUpdate *dlTextUpdate,
+                                  char *textField)
+{
+    int i;
+    Boolean isNumber = False;
+    double value = 0.0;
+    short precision = 0;
+    int status = 0;
+
+    textField[0] = '\0';
+    switch(pR->dataType) {
+    case DBF_STRING:
+	if(pR->array) {
+	    strncpy(textField, (char *)pR->array, MAX_TEXT_UPDATE_WIDTH - 1);
+	    textField[MAX_TEXT_UPDATE_WIDTH - 1] = '\0';
+	}
+	isNumber = False;
+	break;
+    case DBF_ENUM:
+	if(pR->precision >= 0 && pR->hopr + 1 > 0) {
+	    i = (int)pR->value;
+	    if(i >= 0 && i < (int)pR->hopr + 1 && pR->stateStrings[i]) {
+		strncpy(textField, pR->stateStrings[i],
+		        MAX_TEXT_UPDATE_WIDTH - 1);
+		textField[MAX_TEXT_UPDATE_WIDTH - 1] = '\0';
+	    } else {
+		textField[0] = ' ';
+		textField[1] = '\0';
+	    }
+	    isNumber = False;
+	} else {
+	    value = pR->value;
+	    isNumber = True;
+	}
+	break;
+    case DBF_CHAR:
+	if(dlTextUpdate->format == STRING) {
+	    if(pR->array) {
+		int n = pR->elementCount;
+		if(n > MAX_TOKEN_LENGTH - 1) n = MAX_TOKEN_LENGTH - 1;
+		strncpy(textField, (char *)pR->array, n);
+		textField[n] = '\0';
+	    }
+	    isNumber = False;
+	    break;
+	}
+	/* fall through */
+    case DBF_INT:
+    case DBF_LONG:
+    case DBF_FLOAT:
+    case DBF_DOUBLE:
+	value = pR->value;
+	precision = dlTextUpdate->limits.prec;
+	isNumber = True;
+	break;
+    default:
+	medmPostMsg(1, "textUpdateUpdateValueCb:\n"
+	      "  Unknown channel type for %s\n"
+	      "  Cannot attach TextUpdate\n",
+	      dlTextUpdate->monitor.rdbk);
+	break;
+    }
+    if(precision < 0) precision = 0;
+    if(precision > 17) precision = 17;
+
+    if(isNumber) {
+	switch(dlTextUpdate->format) {
+	case STRING:
+	case MEDM_DECIMAL:
+	    cvtDoubleToString(value, textField, precision);
+	    break;
+	case EXPONENTIAL:
+	    sprintf(textField, "%.*e", precision, value);
+	    break;
+	case ENGR_NOTATION:
+	    localCvtDoubleToExpNotationString(value, textField, precision);
+	    break;
+	case COMPACT:
+	    cvtDoubleToCompactString(value, textField, precision);
+	    break;
+	case TRUNCATED:
+	    cvtLongToString((long)value, textField);
+	    break;
+	case HEXADECIMAL:
+	    localCvtLongToHexString((long)value, textField);
+	    break;
+	case SEXAGESIMAL:
+	    medmLocalCvtDoubleToSexaStr(value, textField, precision,
+	      0.0, 0.0, &status);
+	    break;
+	case SEXAGESIMAL_HMS:
+	    medmLocalCvtDoubleToSexaStr(value * 12.0 / M_PI, textField,
+	      precision, 0.0, 0.0, &status);
+	    break;
+	case SEXAGESIMAL_DMS:
+	    medmLocalCvtDoubleToSexaStr(value * 180.0 / M_PI, textField,
+	      precision, 0.0, 0.0, &status);
+	    break;
+	case OCTAL:
+	    cvtLongToOctalString((long)value, textField);
+	    break;
+	default:
+	    medmPostMsg(1, "textUpdateUpdateValueCb:\n"
+		  "  Unknown channel type for %s\n"
+		  "  Cannot attach TextUpdate\n",
+		  dlTextUpdate->monitor.rdbk);
+	    break;
+	}
+    }
+}
+
+static void textUpdateDrawField(DisplayInfo *displayInfo,
+                                DlTextUpdate *dlTextUpdate,
+                                const char *textField, Pixel color,
+                                cairo_t *cr)
+{
+    int i, usedH, usedW, textWidth;
+    double x, y;
+    DlObject *obj = &dlTextUpdate->object;
+
+    UNREFERENCED(displayInfo);
+    i = dmGetBestFontWithInfo(fontTable, MAX_FONTS, DUMMY_TEXT_FIELD,
+        obj->height, obj->width, &usedH, &usedW, FALSE);
+    textWidth = medmTextWidth(i, textField);
+
+  /* For compatibility: only HORIZ_CENTER and HORIZ_RIGHT recalculate the
+     font size if the number does not fit. */
+    if((int)obj->width < textWidth) {
+        switch(dlTextUpdate->align) {
+        case HORIZ_CENTER:
+        case HORIZ_RIGHT:
+            while(i > 0) {
+                i--;
+                textWidth = medmTextWidth(i, textField);
+                if((int)obj->width > textWidth) break;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    switch(dlTextUpdate->align) {
+    case HORIZ_CENTER:
+        x = obj->x + ((double)obj->width - textWidth) / 2.0;
+        break;
+    case HORIZ_RIGHT:
+        x = obj->x + (double)obj->width - textWidth;
+        break;
+    case HORIZ_LEFT:
+    default:
+        x = obj->x;
+        break;
+    }
+    y = obj->y + medmFontAscent(i);
+    medmDrawTextClipped(cr, i, x, y, textField, color,
+                        obj->x, obj->y, obj->width, obj->height);
+}
+
+static void textUpdateFillRect(cairo_t *cr, DlTextUpdate *dlTextUpdate,
+                               Pixel color)
+{
+    medmSetSourcePixel(cr, color);
+    cairo_rectangle(cr, dlTextUpdate->object.x, dlTextUpdate->object.y,
+                    dlTextUpdate->object.width, dlTextUpdate->object.height);
+    cairo_fill(cr);
+}
+
+static void textUpdateDrawElement(DisplayInfo *displayInfo,
+                                  DlElement *dlElement, cairo_t *cr)
+{
+    DlTextUpdate *dlTextUpdate;
+    MedmTextUpdate *ptu;
+    Record *pR;
+    char textField[MAX_TOKEN_LENGTH];
+    Pixel fg, bg;
+
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlTextUpdate = dlElement->structure.textUpdate;
+    ptu = (MedmTextUpdate *)dlElement->data;
+    pR = ptu ? ptu->record : NULL;
+
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        if(pR && pR->connected) {
+            if(pR->readAccess) {
+                textUpdateFormatValue(pR, dlTextUpdate, textField);
+                bg = displayInfo->colormap ?
+                    displayInfo->colormap[dlTextUpdate->monitor.bclr] :
+                    MEDM_RGB(187,187,187);
+                textUpdateFillRect(cr, dlTextUpdate, bg);
+                if(dlTextUpdate->clrmod == ALARM) {
+                    pR->monitorSeverityChanged = True;
+                    fg = alarmColor(pR->severity);
+                } else {
+                    fg = displayInfo->colormap ?
+                        displayInfo->colormap[dlTextUpdate->monitor.clr] :
+                        MEDM_RGB(0,0,0);
+                }
+                textUpdateDrawField(displayInfo, dlTextUpdate, textField,
+                                    fg, cr);
+            } else {
+                textUpdateFillRect(cr, dlTextUpdate, MEDM_RGB(0,0,0));
+            }
+        } else {
+            textUpdateFillRect(cr, dlTextUpdate, MEDM_RGB(255,255,255));
+        }
+        return;
+    }
+
+    /* EDIT/static rendering */
+    bg = displayInfo->colormap ?
+        displayInfo->colormap[dlTextUpdate->monitor.bclr] : MEDM_RGB(187,187,187);
+    fg = displayInfo->colormap ?
+        displayInfo->colormap[dlTextUpdate->monitor.clr] : MEDM_RGB(0,0,0);
+    textUpdateFillRect(cr, dlTextUpdate, bg);
+    if(dlTextUpdate->monitor.rdbk[0]) {
+        textUpdateDrawField(displayInfo, dlTextUpdate,
+                            dlTextUpdate->monitor.rdbk, fg, cr);
+    }
+}
+
+static void textUpdateGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
+{
+    DlTextUpdate *dlTextUpdate = pE->structure.textUpdate;
+
+    *(ppL) = &(dlTextUpdate->limits);
+    *(pN) = dlTextUpdate->monitor.rdbk;
 }
 
 DlElement *createDlTextUpdate(DlElement *p)
@@ -547,7 +437,6 @@ DlElement *parseTextUpdate(DisplayInfo *displayInfo)
     if(!dlElement) return 0;
     dlTextUpdate = dlElement->structure.textUpdate;
 
-
     do {
 	switch( (tokenType=getToken(displayInfo,token)) ) {
 	case T_WORD:
@@ -576,7 +465,6 @@ DlElement *parseTextUpdate(DisplayInfo *displayInfo)
 			break;
 		    }
 		}
-	      /* Backward compatibility */
 		if(!found) {
 		    if(!strcmp(token,"decimal")) {
 			dlTextUpdate->format = MEDM_DECIMAL;
@@ -589,12 +477,8 @@ DlElement *parseTextUpdate(DisplayInfo *displayInfo)
 			dlTextUpdate->format = COMPACT;
 		    } else if(!strcmp(token,"decimal- truncated")) {
 			dlTextUpdate->format = TRUNCATED;
-		      /* (MDA) allow for LANL spelling errors {like
-                         above, but with trailing space} */
 		    } else if(!strcmp(token,"decimal- truncated ")) {
 			dlTextUpdate->format = TRUNCATED;
-		      /* (MDA) allow for LANL spelling errors
-                         {hexidecimal vs. hexadecimal} */
 		    } else if(!strcmp(token,"hexidecimal")) {
 			dlTextUpdate->format = HEXADECIMAL;
 		    }
@@ -611,7 +495,6 @@ DlElement *parseTextUpdate(DisplayInfo *displayInfo)
 			break;
 		    }
 		}
-	      /* Backward compatibility */
 		if(!found) {
 		    if(!strcmp(token,"vert. top")) {
 			dlTextUpdate->align = HORIZ_LEFT;
@@ -649,7 +532,6 @@ void writeDlTextUpdate(FILE *stream, DlElement *dlElement, int level)
 
     memset(indent,'\t',level);
     indent[level] = '\0';
-
 
 #ifdef SUPPORT_0201XX_FILE_FORMAT
     if(MedmUseNewFileFormat) {
@@ -697,14 +579,6 @@ static void textUpdateInheritValues(ResourceBundle *pRCB, DlElement *p)
       FORMAT_RC,     &(dlTextUpdate->format),
       LIMITS_RC,     &(dlTextUpdate->limits),
       -1);
-}
-
-static void textUpdateGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
-{
-    DlTextUpdate *dlTextUpdate = pE->structure.textUpdate;
-
-    *(ppL) = &(dlTextUpdate->limits);
-    *(pN) = dlTextUpdate->monitor.rdbk;
 }
 
 static void textUpdateGetValues(ResourceBundle *pRCB, DlElement *p)

@@ -6,54 +6,144 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
+/*
+ * GTK4/Cairo implementations of MEDM Polyline and Polygon objects.
+ */
 
 #include "medm.h"
+#define INITIAL_NUM_POINTS 16
 
-/* from utils.c - get XOR GC */
-extern GC xorGC;
-
-/* for use in handlePoly*Create() functions */
-static double okRadiansTable[24] = { 0.,
-				     1.*M_PI/4., 1.*M_PI/4.,
-				     2.*M_PI/4., 2.*M_PI/4.,
-				     3.*M_PI/4., 3.*M_PI/4.,
-				     4.*M_PI/4., 4.*M_PI/4.,
-				     5.*M_PI/4., 5.*M_PI/4.,
-				     6.*M_PI/4., 6.*M_PI/4.,
-				     7.*M_PI/4., 7.*M_PI/4.,
-				     0.};
-
-typedef struct _MedmPolygon {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+typedef struct _MedmPoly {
+    DlElement        *dlElement;
     Record           **records;
-} MedmPolygon;
+    DisplayInfo      *displayInfo;
+} MedmPoly;
 
-static void destroyDlPolygon(DisplayInfo *displayInfo, DlElement *pE);
-static void polygonDraw(XtPointer cd);
+/* ------------------------------------------------------------------ */
+/* Shared dynamic-shape helpers                                       */
+/* ------------------------------------------------------------------ */
+static Boolean shapeGetColor(DisplayInfo *displayInfo, DlElement *dlElement,
+                             DlBasicAttribute *attr, DlDynamicAttribute *dynAttr,
+                             MedmPoly *mp, cairo_t *cr, Pixel *color)
+{
+    Record *pRec;
+    DlObject *obj = &dlElement->structure.composite->object;
+
+    if(!mp || !mp->records) {
+        *color = displayInfo->colormap ?
+            displayInfo->colormap[attr->clr] : MEDM_RGB(0,0,0);
+        return True;
+    }
+    pRec = mp->records[0];
+    if(isConnected(mp->records)) {
+        switch(dynAttr->clr) {
+        case ALARM:
+            *color = pRec ? alarmColor(pRec->severity) : MEDM_RGB(255,0,0);
+            break;
+        case STATIC:
+        case DISCRETE:
+        default:
+            *color = displayInfo->colormap ?
+                displayInfo->colormap[attr->clr] : MEDM_RGB(0,0,0);
+            break;
+        }
+        if(!calcVisibility(dynAttr, mp->records)) {
+            if(pRec && !pRec->readAccess) {
+                cairo_set_source_rgb(cr, 0, 0, 0);
+                cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+                cairo_fill(cr);
+            }
+            return False;
+        }
+        if(pRec && !pRec->readAccess) {
+            cairo_set_source_rgb(cr, 0, 0, 0);
+            cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+            cairo_fill(cr);
+            return False;
+        }
+        return True;
+    }
+    if(isStaticDynamic(dynAttr, True)) {
+        *color = displayInfo->colormap ?
+            displayInfo->colormap[attr->clr] : MEDM_RGB(0,0,0);
+        return True;
+    }
+    *color = MEDM_RGB(255,255,255);
+    return True;
+}
+
+static void shapeSetStroke(cairo_t *cr, DlBasicAttribute *attr, Pixel color)
+{
+    medmSetSourcePixel(cr, color);
+    cairo_set_line_width(cr, attr->width > 0 ? attr->width : 1);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    if(attr->style == DASH) {
+        double dashes[2] = {4.0, 4.0};
+        cairo_set_dash(cr, dashes, 2, 0);
+    } else {
+        cairo_set_dash(cr, NULL, 0, 0);
+    }
+}
+
+static void shapeDestroyRecords(MedmPoly *mp)
+{
+    if(mp && mp->records) {
+        int i;
+        for(i = 0; i < MAX_CALC_RECORDS; i++) {
+            if(mp->records[i]) medmDestroyRecord(mp->records[i]);
+        }
+        free((char *)mp->records);
+        mp->records = NULL;
+    }
+}
+
+/* Original dispatch editVertex callback: find a vertex within 6 pixels of
+   the press and start the interactive drag through medmEditGtk.c. */
+static int shapeEditVertex(DlElement *el, int x0, int y0)
+{
+    XPoint *pts;
+    int n, i;
+
+    if(!el) return 0;
+    if(el->type == DL_Polyline) {
+        pts = el->structure.polyline->points;
+        n = el->structure.polyline->nPoints;
+    } else if(el->type == DL_Polygon) {
+        pts = el->structure.polygon->points;
+        n = el->structure.polygon->nPoints;
+    } else {
+        return 0;
+    }
+    if(!pts) return 0;
+    for(i = 0; i < n; i++) {
+        if(pts[i].x + 6 > x0 && pts[i].x - 6 < x0 &&
+           pts[i].y + 6 > y0 && pts[i].y - 6 < y0) {
+            return medmEditStartVertexDrag(el, i, x0, y0) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+/* ================================================================== */
+/* Polygon                                                            */
+/* ================================================================== */
 static void polygonUpdateValueCb(XtPointer cd);
-static void polygonDestroyCb(XtPointer cd);
-static void polygonGetRecord(XtPointer, Record **, int *);
+static void polygonDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void polygonCleanup(DlElement *dlElement);
 static void polygonGetValues(ResourceBundle *pRCB, DlElement *p);
 static void polygonInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void polygonSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void polygonMove(DlElement *, int, int);
-static void polygonScale(DlElement *, int, int);
+static void polygonMove(DlElement *dlElement, int xOffset, int yOffset);
+static void polygonScale(DlElement *dlElement, int xOffset, int yOffset);
 static void polygonOrient(DlElement *dlElement, int type, int xCenter,
-  int yCenter);
-static int handlePolygonVertexManipulation(DlElement *, int, int);
+                          int yCenter);
+static void polygonDrawElement(DisplayInfo *displayInfo,
+                               DlElement *dlElement, cairo_t *cr);
 
 static DlDispatchTable polygonDlDispatchTable = {
     createDlPolygon,
-    destroyDlPolygon,
+    polygonDestroy,
     executeDlPolygon,
     hideDlPolygon,
     writeDlPolygon,
@@ -65,42 +155,36 @@ static DlDispatchTable polygonDlDispatchTable = {
     polygonMove,
     polygonScale,
     polygonOrient,
-    handlePolygonVertexManipulation,
-    NULL};
+    shapeEditVertex,
+    polygonCleanup,
+    polygonDrawElement
+};
 
-static void drawPolygon(MedmPolygon *pp)
+static void polygonUpdateValueCb(XtPointer cd)
 {
-    DisplayInfo *displayInfo = pp->updateTask->displayInfo;
-    Widget widget = pp->updateTask->displayInfo->drawingArea;
-    Display *display = XtDisplay(widget);
-    DlPolygon *dlPolygon = pp->dlElement->structure.polygon;
-
-    if(dlPolygon->attr.fill == F_SOLID) {
-	XFillPolygon(display,displayInfo->updatePixmap,displayInfo->gc,
-	  dlPolygon->points,dlPolygon->nPoints,Complex,CoordModeOrigin);
-    } else
-      if(dlPolygon->attr.fill == F_OUTLINE) {
-	  XDrawLines(display,displayInfo->updatePixmap,displayInfo->gc,
-	    dlPolygon->points,dlPolygon->nPoints,CoordModeOrigin);
-      }
+    Record *pR = (Record *)cd;
+    MedmPoly *mp = (MedmPoly *)pR->clientData;
+    if(mp && mp->displayInfo) medmRequestRedraw(mp->displayInfo);
 }
 
-static void calculateTheBoundingBox(DlPolygon *dlPolygon)
+static void calculatePolygonBoundingBox(DlPolygon *dlPolygon)
 {
     int minX = INT_MAX, maxX = INT_MIN, minY = INT_MAX, maxY = INT_MIN;
     int i;
+
+    if(dlPolygon->nPoints < 1) return;
     for(i = 0; i < dlPolygon->nPoints; i++) {
-	minX = MIN(minX,dlPolygon->points[i].x);
-	maxX = MAX(maxX,dlPolygon->points[i].x);
-	minY = MIN(minY,dlPolygon->points[i].y);
-	maxY = MAX(maxY,dlPolygon->points[i].y);
+	minX = MIN(minX, dlPolygon->points[i].x);
+	maxX = MAX(maxX, dlPolygon->points[i].x);
+	minY = MIN(minY, dlPolygon->points[i].y);
+	maxY = MAX(maxY, dlPolygon->points[i].y);
     }
     if(dlPolygon->attr.fill == F_SOLID) {
 	dlPolygon->object.x = minX;
 	dlPolygon->object.y = minY;
 	dlPolygon->object.width = maxX - minX;
 	dlPolygon->object.height = maxY - minY;
-    } else {            /* F_OUTLINE, therfore lineWidth is a factor */
+    } else {
 	dlPolygon->object.x = minX - dlPolygon->attr.width/2;
 	dlPolygon->object.y = minY - dlPolygon->attr.width/2;
 	dlPolygon->object.width = maxX - minX + dlPolygon->attr.width;
@@ -110,173 +194,75 @@ static void calculateTheBoundingBox(DlPolygon *dlPolygon)
 
 void executeDlPolygon(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    DlPolygon *dlPolygon = dlElement->structure.polygon;
+    DlPolygon *dlPolygon;
 
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
+    dlPolygon = dlElement->structure.polygon;
     if(dlElement->hidden) return;
 
-    if(displayInfo->traversalMode == DL_EXECUTE  &&
+    if(displayInfo->traversalMode == DL_EXECUTE &&
       *dlPolygon->dynAttr.chan[0]) {
-	MedmPolygon *pp;
-	DlObject object;
-
+	MedmPoly *mp;
 	if(dlElement->data) {
-	    pp = (MedmPolygon *)dlElement->data;
+	    mp = (MedmPoly *)dlElement->data;
+	    mp->displayInfo = displayInfo;
 	} else {
-	    pp = (MedmPolygon *)malloc(sizeof(MedmPolygon));
-	    dlElement->updateType = DYNAMIC_GRAPHIC;
-	    dlElement->data = (void *)pp;
-	    if(pp == NULL) {
+	    mp = (MedmPoly *)calloc(1, sizeof(MedmPoly));
+	    if(!mp) {
 		medmPrintf(1,"\nexecuteDlPolygon: Memory allocation error\n");
 		return;
 	    }
-	  /* Pre-initialize */
-	    pp->updateTask = NULL;
-	    pp->records = NULL;
-	    pp->dlElement = dlElement;
-
-#if 1
-	    object = dlPolygon->object;
-	    object.width++;
-	    object.height++;
-#endif
-	    pp->updateTask = updateTaskAddTask(displayInfo,
-	      &object,
-	      polygonDraw,
-	      (XtPointer)pp);
-
-	    if(pp->updateTask == NULL) {
-		medmPrintf(1,"\nexecuteDlPolygon: Memory allocation error\n");
-	    } else {
-		updateTaskAddDestroyCb(pp->updateTask,polygonDestroyCb);
-		updateTaskAddNameCb(pp->updateTask,polygonGetRecord);
-	    }
+	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    dlElement->data = (void *)mp;
+	    mp->dlElement = dlElement;
+	    mp->displayInfo = displayInfo;
 	    if(!isStaticDynamic(&dlPolygon->dynAttr, True)) {
-		pp->records = medmAllocateDynamicRecords(&dlPolygon->dynAttr,
-		  polygonUpdateValueCb, NULL, (XtPointer) pp);
+		mp->records = medmAllocateDynamicRecords(&dlPolygon->dynAttr,
+		  polygonUpdateValueCb, NULL, (XtPointer)mp);
 		calcPostfix(&dlPolygon->dynAttr);
-		setDynamicAttrMonitorFlags(&dlPolygon->dynAttr, pp->records);
+		setDynamicAttrMonitorFlags(&dlPolygon->dynAttr, mp->records);
 	    }
 	}
     } else {
-      /* Static */
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
 	dlElement->updateType = STATIC_GRAPHIC;
-	executeDlBasicAttribute(displayInfo,&(dlPolygon->attr));
-	if(dlPolygon->attr.fill == F_SOLID) {
-	    XFillPolygon(display,drawable,displayInfo->gc,
-	      dlPolygon->points,dlPolygon->nPoints,Complex,CoordModeOrigin);
-	} else if(dlPolygon->attr.fill == F_OUTLINE) {
-	    XDrawLines(display,drawable,displayInfo->gc,
-	      dlPolygon->points,dlPolygon->nPoints,CoordModeOrigin);
-	}
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlPolygon(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
     hideDrawnElement(displayInfo, dlElement);
 }
 
-static void polygonUpdateValueCb(XtPointer cd)
+static void polygonDrawElement(DisplayInfo *displayInfo,
+                               DlElement *dlElement, cairo_t *cr)
 {
-    MedmPolygon *pp = (MedmPolygon *)((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pp->updateTask);
-}
-
-static void polygonDraw(XtPointer cd)
-{
-    MedmPolygon *pp = (MedmPolygon *)cd;
-    Record *pR = pp->records?pp->records[0]:NULL;
-    DisplayInfo *displayInfo = pp->updateTask->displayInfo;
-    XGCValues gcValues;
-    unsigned long gcValueMask;
-    Display *display = XtDisplay(pp->updateTask->displayInfo->drawingArea);
-    DlPolygon *dlPolygon = pp->dlElement->structure.polygon;
-
-    if(isConnected(pp->records)) {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	switch (dlPolygon->dynAttr.clr) {
-	case STATIC :
-	case DISCRETE:
-	    gcValues.foreground = displayInfo->colormap[dlPolygon->attr.clr];
-	    break;
-	case ALARM :
-	    gcValues.foreground = alarmColor(pR->severity);
-	    break;
-	default :
-	    gcValues.foreground = displayInfo->colormap[dlPolygon->attr.clr];
-	    break;
-	}
-	gcValues.line_width = dlPolygon->attr.width;
-	gcValues.line_style = ((dlPolygon->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-
-      /* Draw depending on visibility */
-	if(calcVisibility(&dlPolygon->dynAttr, pp->records))
-	  drawPolygon(pp);
-	if(!pR->readAccess) {
-	    drawBlackRectangle(pp->updateTask);
-	}
-    } else if(isStaticDynamic(&dlPolygon->dynAttr, True)) {
-      /* clr and vis are both static */
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = displayInfo->colormap[dlPolygon->attr.clr];
-	gcValues.line_width = dlPolygon->attr.width;
-	gcValues.line_style = ((dlPolygon->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawPolygon(pp);
-    } else {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = WhitePixel(display,DefaultScreen(display));
-	gcValues.line_width = dlPolygon->attr.width;
-	gcValues.line_style = ((dlPolygon->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawPolygon(pp);
-    }
-}
-
-static void polygonDestroyCb(XtPointer cd)
-{
-    MedmPolygon *pp = (MedmPolygon *)cd;
-
-    if(pp) {
-	Record **records = pp->records;
-
-	if(records) {
-	    int i;
-	    for(i=0; i < MAX_CALC_RECORDS; i++) {
-		if(records[i]) medmDestroyRecord(records[i]);
-	    }
-	    free((char *)records);
-	}
-	if(pp->dlElement) pp->dlElement->data = NULL;
-	free((char *)pp);
-    }
-    return;
-}
-
-static void polygonGetRecord(XtPointer cd, Record **record, int *count)
-{
-    MedmPolygon *pp = (MedmPolygon *)cd;
+    DlPolygon *dlPolygon;
+    MedmPoly *mp;
+    Pixel color;
     int i;
 
-    *count = 0;
-    if(pp && pp->records) {
-	for(i=0; i < MAX_CALC_RECORDS; i++) {
-	    if(pp->records[i]) {
-		record[(*count)++] = pp->records[i];
-	    }
-	}
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlPolygon = dlElement->structure.polygon;
+    mp = (MedmPoly *)dlElement->data;
+    if(dlPolygon->nPoints < 2) return;
+
+    if(!shapeGetColor(displayInfo, dlElement, &dlPolygon->attr,
+                      &dlPolygon->dynAttr, mp, cr, &color))
+        return;
+    shapeSetStroke(cr, &dlPolygon->attr, color);
+    cairo_move_to(cr, dlPolygon->points[0].x, dlPolygon->points[0].y);
+    for(i = 1; i < dlPolygon->nPoints; i++) {
+        cairo_line_to(cr, dlPolygon->points[i].x, dlPolygon->points[i].y);
+    }
+    if(dlPolygon->attr.fill == F_SOLID) {
+        cairo_close_path(cr);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_fill(cr);
+    } else if(dlPolygon->attr.fill == F_OUTLINE) {
+        cairo_stroke(cr);
     }
 }
-
 
 DlElement *createDlPolygon(DlElement *p)
 {
@@ -305,7 +291,6 @@ DlElement *createDlPolygon(DlElement *p)
       &polygonDlDispatchTable))) {
 	free(dlPolygon);
     }
-
     return(dlElement);
 }
 
@@ -314,10 +299,8 @@ void parsePolygonPoints(DisplayInfo *displayInfo, DlPolygon *dlPolygon)
     char token[MAX_TOKEN_LENGTH];
     TOKEN tokenType;
     int nestingLevel;
-#define INITIAL_NUM_POINTS 16
     int pointsArraySize = INITIAL_NUM_POINTS;
 
-/* initialize some data in structure */
     dlPolygon->nPoints = 0;
     dlPolygon->points = (XPoint *)malloc(pointsArraySize*sizeof(XPoint));
 
@@ -327,7 +310,6 @@ void parsePolygonPoints(DisplayInfo *displayInfo, DlPolygon *dlPolygon)
 	case T_WORD:
 	    if(!strcmp(token,"(")) {
 		if(dlPolygon->nPoints >= pointsArraySize) {
-		  /* reallocate the points array: enlarge by 4X, etc */
 		    pointsArraySize *= 4;
 		    dlPolygon->points = (XPoint *)realloc(
 		      dlPolygon->points,
@@ -335,10 +317,10 @@ void parsePolygonPoints(DisplayInfo *displayInfo, DlPolygon *dlPolygon)
 		}
 		getToken(displayInfo,token);
 		dlPolygon->points[dlPolygon->nPoints].x = atoi(token);
-		getToken(displayInfo,token);	/* separator	*/
+		getToken(displayInfo,token);
 		getToken(displayInfo,token);
 		dlPolygon->points[dlPolygon->nPoints].y = atoi(token);
-		getToken(displayInfo,token);	/*   ")"	*/
+		getToken(displayInfo,token);
 		dlPolygon->nPoints++;
 	    }
 	    break;
@@ -356,9 +338,9 @@ void parsePolygonPoints(DisplayInfo *displayInfo, DlPolygon *dlPolygon)
     } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
       && (tokenType != T_EOF) );
 
-  /* ensure closure of the polygon... */
-    if(dlPolygon->points[0].x != dlPolygon->points[dlPolygon->nPoints-1].x &&
-      dlPolygon->points[0].y != dlPolygon->points[dlPolygon->nPoints-1].y) {
+    if(dlPolygon->nPoints > 0 &&
+      (dlPolygon->points[0].x != dlPolygon->points[dlPolygon->nPoints-1].x &&
+       dlPolygon->points[0].y != dlPolygon->points[dlPolygon->nPoints-1].y)) {
 	if(dlPolygon->nPoints >= pointsArraySize) {
 	    dlPolygon->points = (XPoint *)realloc(dlPolygon->points,
 	      (dlPolygon->nPoints+2)*sizeof(XPoint));
@@ -376,6 +358,7 @@ DlElement *parsePolygon(DisplayInfo *displayInfo)
     int nestingLevel = 0;
     DlPolygon *dlPolygon;
     DlElement *dlElement = createDlPolygon(NULL);
+
     if(!dlElement) return 0;
     dlPolygon = dlElement->structure.polygon;
     do {
@@ -383,15 +366,12 @@ DlElement *parsePolygon(DisplayInfo *displayInfo)
 	case T_WORD:
 	    if(!strcmp(token,"object"))
 	      parseObject(displayInfo,&(dlPolygon->object));
-	    else
-	      if(!strcmp(token,"basic attribute"))
-		parseBasicAttribute(displayInfo,&(dlPolygon->attr));
-	      else
-		if(!strcmp(token,"dynamic attribute"))
-		  parseDynamicAttribute(displayInfo,&(dlPolygon->dynAttr));
-		else
-		  if(!strcmp(token,"points"))
-		    parsePolygonPoints(displayInfo,dlPolygon);
+	    else if(!strcmp(token,"basic attribute"))
+	      parseBasicAttribute(displayInfo,&(dlPolygon->attr));
+	    else if(!strcmp(token,"dynamic attribute"))
+	      parseDynamicAttribute(displayInfo,&(dlPolygon->dynAttr));
+	    else if(!strcmp(token,"points"))
+	      parsePolygonPoints(displayInfo,dlPolygon);
 	    break;
 	case T_EQUAL:
 	    break;
@@ -410,9 +390,6 @@ DlElement *parsePolygon(DisplayInfo *displayInfo)
     return dlElement;
 }
 
-/*
- * function to write all points of polygon out
- */
 void writeDlPolygonPoints(FILE *stream, DlPolygon *dlPolygon, int level)
 {
     int i;
@@ -420,16 +397,13 @@ void writeDlPolygonPoints(FILE *stream, DlPolygon *dlPolygon, int level)
 
     memset(indent,'\t',level);
     indent[level] = '\0';
-
     fprintf(stream,"\n%spoints {",indent);
     for(i = 0; i < dlPolygon->nPoints; i++) {
 	fprintf(stream,"\n%s\t(%d,%d)",indent,
 	  dlPolygon->points[i].x,dlPolygon->points[i].y);
     }
-
     fprintf(stream,"\n%s}",indent);
 }
-
 
 void writeDlPolygon(FILE *stream, DlElement *dlElement, int level)
 {
@@ -460,353 +434,11 @@ void writeDlPolygon(FILE *stream, DlElement *dlElement, int level)
 #endif
 }
 
-/*
- * Manipulate a polygon vertex
- */
-static int handlePolygonVertexManipulation(DlElement *dlElement,int x0, int y0)
-{
-    XEvent event;
-    Window window;
-    int i;
-    int x01, y01;
-    DlPolygon *dlPolygon = dlElement->structure.polygon;
-    int pointIndex = 0;
-
-    int deltaX, deltaY, okIndex;
-    double radians, okRadians, length;
-    int foundVertex = False;
-
-    window = XtWindow(currentDisplayInfo->drawingArea);
-
-    for(i = 0; i < dlPolygon->nPoints; i++) {
-	x01 = dlPolygon->points[i].x;
-	y01 = dlPolygon->points[i].y;
-#define TOR 6
-	if((x01 + TOR > x0) && (x01 - TOR < x0) &&
-	  (y01 + TOR > y0) && (y01 - TOR < y0)) {
-	    pointIndex = i;
-	    foundVertex = True;
-	    break;
-	}
-#undef TOR
-    }
-
-    if(!foundVertex) return 0;
-
-    XGrabPointer(display,window,FALSE,
-      (unsigned int) (PointerMotionMask|ButtonMotionMask|ButtonReleaseMask),
-      GrabModeAsync,GrabModeAsync,None,None,CurrentTime);
-    /*XGrabServer(display);*/
-
-
-  /* Loop until button is released */
-    while(TRUE) {
-	XtAppNextEvent(appContext,&event);
-	switch(event.type) {
-	case ButtonRelease:
-	  /* Modify point and leave here */
-	    if(event.xbutton.state & ShiftMask) {
-	      /* Constrain to 45 degree increments */
-		deltaX = event.xbutton.x - dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].x;
-		deltaY = event.xbutton.y - dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].y;
-		length = sqrt(pow((double)deltaX,2.) + pow((double)deltaY,2.0));
-		radians = atan2((double)(deltaY),(double)(deltaX));
-	      /* Use positive radians */
-		if(radians < 0.) radians = 2*M_PI + radians;
-		okIndex = (int)((radians*8.0)/M_PI);
-		okRadians = okRadiansTable[okIndex];
-		x01 = (int)(cos(okRadians)*length) + dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].x;
-		y01 = (int)(sin(okRadians)*length) + dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].y;
-		dlPolygon->points[pointIndex].x = x01;
-		dlPolygon->points[pointIndex].y = y01;
-	    } else {
-	      /* Unconstrained */
-		dlPolygon->points[pointIndex].x = event.xbutton.x;
-		dlPolygon->points[pointIndex].y = event.xbutton.y;
-	    }
-
-	  /* Also update 0 or nPoints-1 point to keep order of polygon same */
-	    if(pointIndex == 0) {
-		dlPolygon->points[dlPolygon->nPoints-1] = dlPolygon->points[0];
-	    } else if(pointIndex == dlPolygon->nPoints-1) {
-		dlPolygon->points[0] = dlPolygon->points[dlPolygon->nPoints-1];
-	    }
-
-	    XUngrabPointer(display,CurrentTime);
-	    /*XUngrabServer(display);*/
-	    XFlush(display);
-            calculateTheBoundingBox(dlPolygon);
-	  /* Update global resource bundle  - then do create out of it */
-	    globalResourceBundle.x = dlPolygon->object.x;
-	    globalResourceBundle.y = dlPolygon->object.y;
-	    globalResourceBundle.width = dlPolygon->object.width;
-	    globalResourceBundle.height = dlPolygon->object.height;
-
-	    dmTraverseNonWidgetsInDisplayList(currentDisplayInfo);
-	  /* Since dmTraverseNonWidgets... clears the window, redraw highlights */
-	    highlightSelectedElements();
-	    return 1;
-
-	case MotionNotify:
-	  /* Undraw old line segments */
-	    if(pointIndex > 0)
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[pointIndex-1].x,
-		dlPolygon->points[pointIndex-1].y, x01,y01);
-	    else
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[MAX(dlPolygon->nPoints-2,0)].x,
-		dlPolygon->points[MAX(dlPolygon->nPoints-2,0)].y, x01,y01);
-
-	    if(pointIndex < dlPolygon->nPoints-1)
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[pointIndex+1].x,
-		dlPolygon->points[pointIndex+1].y, x01,y01);
-	    else
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[0].x,dlPolygon->points[0].y, x01,y01);
-
-	    if(event.xmotion.state & ShiftMask) {
-	      /* Constrain redraw to 45 degree increments */
-		deltaX =  event.xmotion.x - dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].x;
-		deltaY = event.xmotion.y - dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].y;
-		length = sqrt(pow((double)deltaX,2.) + pow((double)deltaY,2.0));
-		radians = atan2((double)(deltaY),(double)(deltaX));
-	      /* Use positive radians */
-		if(radians < 0.) radians = 2*M_PI + radians;
-		okIndex = (int)((radians*8.0)/M_PI);
-		okRadians = okRadiansTable[okIndex];
-		x01 = (int)(cos(okRadians)*length) + dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].x;
-		y01 = (int)(sin(okRadians)*length) + dlPolygon->points[
-		  (pointIndex > 0 ? pointIndex-1 : dlPolygon->nPoints-1)].y;
-	    } else {
-	      /* Unconstrained */
-		x01 = event.xmotion.x;
-		y01 = event.xmotion.y;
-	    }
-	  /* Draw new line segments */
-	    if(pointIndex > 0)
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[pointIndex-1].x,
-		dlPolygon->points[pointIndex-1].y, x01,y01);
-	    else
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[MAX(dlPolygon->nPoints-2,0)].x,
-		dlPolygon->points[MAX(dlPolygon->nPoints-2,0)].y, x01,y01);
-	    if(pointIndex < dlPolygon->nPoints-1)
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[pointIndex+1].x,
-		dlPolygon->points[pointIndex+1].y, x01,y01);
-	    else
-	      XDrawLine(display,window,xorGC,
-		dlPolygon->points[0].x,dlPolygon->points[0].y, x01,y01);
-	    break;
-
-	default:
-	    XtDispatchEvent(&event);
-	    break;
-	}
-    }
-}
-
-DlElement *handlePolygonCreate(int x0, int y0)
-{
-    XEvent event, newEvent;
-    int newEventType;
-    Window window;
-    DlPolygon *dlPolygon;
-    DlElement *dlElement;
-#define INITIAL_NUM_POINTS 16
-    int pointsArraySize = INITIAL_NUM_POINTS;
-    int x01, y01;
-
-    int deltaX, deltaY, okIndex;
-    double radians, okRadians, length;
-
-    window = XtWindow(currentDisplayInfo->drawingArea);
-    if(!(dlElement = createDlPolygon(NULL))) return 0;
-    dlPolygon = dlElement->structure.polygon;
-    polygonInheritValues(&globalResourceBundle,dlElement);
-    objectAttributeSet(&(dlPolygon->object),x0,y0,0,0);
-
-  /* First click is first point... */
-    dlPolygon->nPoints = 1;
-    dlPolygon->points = (XPoint *)malloc((pointsArraySize+3)*sizeof(XPoint));
-    dlPolygon->points[0].x = (short)x0;
-    dlPolygon->points[0].y = (short)y0;
-    x01 = x0; y01 = y0;
-
-    XGrabPointer(display,window,FALSE,
-      (unsigned int) (PointerMotionMask|ButtonMotionMask|ButtonPressMask|ButtonReleaseMask),
-      GrabModeAsync,GrabModeAsync,None,None,CurrentTime);
-    /*XGrabServer(display);*/
-
-  /* Now loop until button is double-clicked */
-    while(TRUE) {
-	XtAppNextEvent(appContext,&event);
-	switch(event.type) {
-	case ButtonPress:
-	    XWindowEvent(display,XtWindow(currentDisplayInfo->drawingArea),
-	      ButtonPressMask|Button1MotionMask|PointerMotionMask,&newEvent);
-	    newEventType = newEvent.type;
-	    if(newEventType == ButtonPress) {
-	      /* -> Double click... add last point and leave here */
-		if(event.xbutton.state & ShiftMask) {
-		  /* Constrain to 45 degree increments */
-		    deltaX = event.xbutton.x -
-		      dlPolygon->points[dlPolygon->nPoints-1].x;
-		    deltaY = event.xbutton.y -
-		      dlPolygon->points[dlPolygon->nPoints-1].y;
-		    length = sqrt(pow((double)deltaX,2.) + pow((double)deltaY,2.0));
-		    radians = atan2((double)(deltaY),(double)(deltaX));
-				/* use positive radians */
-		    if(radians < 0.) radians = 2*M_PI + radians;
-		    okIndex = (int)((radians*8.0)/M_PI);
-		    okRadians = okRadiansTable[okIndex];
-		    x01 = (int)(cos(okRadians)*length)
-		      + dlPolygon->points[dlPolygon->nPoints-1].x;
-		    y01 = (int)(sin(okRadians)*length)
-		      + dlPolygon->points[dlPolygon->nPoints-1].y;
-		    dlPolygon->nPoints++;
-		    dlPolygon->points[dlPolygon->nPoints-1].x = x01;
-		    dlPolygon->points[dlPolygon->nPoints-1].y = y01;
-		} else {
-		  /* Unconstrained */
-		    dlPolygon->nPoints++;
-		    dlPolygon->points[dlPolygon->nPoints-1].x = event.xbutton.x;
-		    dlPolygon->points[dlPolygon->nPoints-1].y = event.xbutton.y;
-		}
-		XUngrabPointer(display,CurrentTime);
-		/*XUngrabServer(display);*/
-		XFlush(display);
-	      /* To ensure closure, make sure last point = first point */
-		if(!(dlPolygon->points[0].x ==
-		  dlPolygon->points[dlPolygon->nPoints-1].x &&
-		  dlPolygon->points[0].y ==
-		  dlPolygon->points[dlPolygon->nPoints-1].y)) {
-		    dlPolygon->points[dlPolygon->nPoints] = dlPolygon->points[0];
-		    dlPolygon->nPoints++;
-		}
-		calculateTheBoundingBox(dlPolygon);
-		XCopyArea(display,currentDisplayInfo->drawingAreaPixmap,
-		  XtWindow(currentDisplayInfo->drawingArea),
-		  currentDisplayInfo->gc,
-		  dlPolygon->object.x, dlPolygon->object.y,
-		  dlPolygon->object.width, dlPolygon->object.height,
-		  dlPolygon->object.x, dlPolygon->object.y);
-		XBell(display,50); XBell(display,50);
-		return (dlElement);
-	    } else {
-	      /* Not last point: more points to add.. */
-	      /* Undraw old line segments */
-		XDrawLine(display,window,xorGC,
-		  dlPolygon->points[dlPolygon->nPoints-1].x,
-		  dlPolygon->points[dlPolygon->nPoints-1].y, x01, y01);
-		if(dlPolygon->nPoints > 1)
-		  XDrawLine(display,window,xorGC,dlPolygon->points[0].x,
-		    dlPolygon->points[0].y, x01, y01);
-
-	      /* New line segment added: update coordinates */
-		if(dlPolygon->nPoints >= pointsArraySize) {
-		  /* Reallocate the points array: enlarge by 4X, etc */
-		    pointsArraySize *= 4;
-		    dlPolygon->points = (XPoint *)realloc(dlPolygon->points,
-		      (pointsArraySize+3)*sizeof(XPoint));
-		}
-
-		if(event.xbutton.state & ShiftMask) {
-		  /* Constrain to 45 degree increments */
-		    deltaX = event.xbutton.x - dlPolygon->points[dlPolygon->nPoints-1].x;
-		    deltaY = event.xbutton.y - dlPolygon->points[dlPolygon->nPoints-1].y;
-		    length = sqrt(pow((double)deltaX,2.) + pow((double)deltaY,2.0));
-		    radians = atan2((double)(deltaY),(double)(deltaX));
-		  /* Use positive radians */
-		    if(radians < 0.) radians = 2*M_PI + radians;
-		    okIndex = (int)((radians*8.0)/M_PI);
-		    okRadians = okRadiansTable[okIndex];
-		    x01 = (int)(cos(okRadians)*length)
-		      + dlPolygon->points[dlPolygon->nPoints-1].x;
-		    y01 = (int)(sin(okRadians)*length)
-		      + dlPolygon->points[dlPolygon->nPoints-1].y;
-		    dlPolygon->nPoints++;
-		    dlPolygon->points[dlPolygon->nPoints-1].x = x01;
-		    dlPolygon->points[dlPolygon->nPoints-1].y = y01;
-		} else {
-		  /* Unconstrained */
-		    dlPolygon->nPoints++;
-		    dlPolygon->points[dlPolygon->nPoints-1].x = event.xbutton.x;
-		    dlPolygon->points[dlPolygon->nPoints-1].y = event.xbutton.y;
-		    x01 = event.xbutton.x; y01 = event.xbutton.y;
-		}
-	      /* Draw new line segments */
-		XDrawLine(display,window,xorGC,
-		  dlPolygon->points[dlPolygon->nPoints-2].x,
-		  dlPolygon->points[dlPolygon->nPoints-2].y,
-		  dlPolygon->points[dlPolygon->nPoints-1].x,
-		  dlPolygon->points[dlPolygon->nPoints-1].y);
-		if(dlPolygon->nPoints > 1) XDrawLine(display,window,xorGC,
-		  dlPolygon->points[0].x,dlPolygon->points[0].y,x01,y01);
-	    }
-	    break;
-
-	case MotionNotify:
-	  /* Undraw old line segments */
-	    XDrawLine(display,window,xorGC,
-	      dlPolygon->points[dlPolygon->nPoints-1].x,
-	      dlPolygon->points[dlPolygon->nPoints-1].y,
-	      x01, y01);
-	    if(dlPolygon->nPoints > 1) XDrawLine(display,window,xorGC,
-	      dlPolygon->points[0].x,dlPolygon->points[0].y, x01, y01);
-
-	    if(event.xmotion.state & ShiftMask) {
-	      /* Constrain redraw to 45 degree increments */
-		deltaX = event.xmotion.x -
-		  dlPolygon->points[dlPolygon->nPoints-1].x;
-		deltaY = event.xmotion.y -
-		  dlPolygon->points[dlPolygon->nPoints-1].y;
-		length = sqrt(pow((double)deltaX,2.) + pow((double)deltaY,2.0));
-		radians = atan2((double)(deltaY),(double)(deltaX));
-	      /* Use positive radians */
-		if(radians < 0.) radians = 2*M_PI + radians;
-		okIndex = (int)((radians*8.0)/M_PI);
-		okRadians = okRadiansTable[okIndex];
-		x01 = (int)(cos(okRadians)*length)
-		  + dlPolygon->points[dlPolygon->nPoints-1].x;
-		y01 = (int)(sin(okRadians)*length)
-		  + dlPolygon->points[dlPolygon->nPoints-1].y;
-	    } else {
-	      /* Unconstrained */
-		x01 = event.xmotion.x;
-		y01 = event.xmotion.y;
-	    }
-	  /* Draw new last line segment */
-	    XDrawLine(display,window,xorGC,
-	      dlPolygon->points[dlPolygon->nPoints-1].x,
-	      dlPolygon->points[dlPolygon->nPoints-1].y,
-	      x01,y01);
-	    if(dlPolygon->nPoints > 1) XDrawLine(display,window,xorGC,
-	      dlPolygon->points[0].x,dlPolygon->points[0].y, x01,y01);
-
-	    break;
-
-	default:
-	    XtDispatchEvent(&event);
-	    break;
-	}
-    }
-}
-
 static void polygonMove(DlElement *dlElement, int xOffset, int yOffset)
 {
     int i;
     XPoint *pts;
+
     if(dlElement->type != DL_Polygon) return;
     dlElement->structure.polygon->object.x += xOffset;
     dlElement->structure.polygon->object.y += yOffset;
@@ -826,11 +458,12 @@ static void polygonScale(DlElement *dlElement, int xOffset, int yOffset)
 
     if(dlElement->type != DL_Polygon) return;
     dlPolygon = dlElement->structure.polygon;
-
     width = MAX(1,((int)dlPolygon->object.width + xOffset));
     height = MAX(1,((int)dlPolygon->object.height + yOffset));
-    sX = (float)((float)width/(float)(dlPolygon->object.width));
-    sY = (float)((float)(height)/(float)(dlPolygon->object.height));
+    sX = (float)((float)width/(float)(dlPolygon->object.width ?
+        dlPolygon->object.width : 1));
+    sY = (float)((float)(height)/(float)(dlPolygon->object.height ?
+        dlPolygon->object.height : 1));
     for(i = 0; i < dlPolygon->nPoints; i++) {
 	dlPolygon->points[i].x = (short) (dlPolygon->object.x +
 	  sX*(dlPolygon->points[i].x - dlPolygon->object.x));
@@ -839,7 +472,7 @@ static void polygonScale(DlElement *dlElement, int xOffset, int yOffset)
     }
     dlPolygon->object.width = width;
     dlPolygon->object.height = height;
-    calculateTheBoundingBox(dlPolygon);
+    calculatePolygonBoundingBox(dlPolygon);
 }
 
 static void polygonOrient(DlElement *dlElement, int type, int xCenter,
@@ -875,7 +508,7 @@ static void polygonOrient(DlElement *dlElement, int type, int xCenter,
 	    break;
 	}
     }
-    calculateTheBoundingBox(dlPolygon);
+    calculatePolygonBoundingBox(dlPolygon);
 }
 
 static void polygonInheritValues(ResourceBundle *pRCB, DlElement *p)
@@ -896,10 +529,35 @@ static void polygonInheritValues(ResourceBundle *pRCB, DlElement *p)
       -1);
 }
 
+static void polygonCleanup(DlElement *pE)
+{
+    MedmPoly *mp;
+
+    if(!pE) return;
+    mp = (MedmPoly *)pE->data;
+    if(mp) {
+        shapeDestroyRecords(mp);
+        pE->data = NULL;
+        free((char *)mp);
+    }
+    pE->widget = NULL;
+}
+
 static void destroyDlPolygon(DisplayInfo *displayInfo, DlElement *pE)
 {
-    free((char *)pE->structure.polygon->points);
-    genericDestroy(displayInfo, pE);
+    DlPolygon *dlPolygon;
+
+    if(!pE) return;
+    dlPolygon = pE->structure.polygon;
+    polygonCleanup(pE);
+    free((char *)dlPolygon->points);
+    free((char *)dlPolygon);
+    destroyDlElement(displayInfo, pE);
+}
+
+static void polygonDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    destroyDlPolygon(displayInfo, dlElement);
 }
 
 static void polygonGetValues(ResourceBundle *pRCB, DlElement *p)
@@ -908,6 +566,7 @@ static void polygonGetValues(ResourceBundle *pRCB, DlElement *p)
     int x, y;
     unsigned int width, height;
     int xOffset, yOffset;
+
     medmGetValues(pRCB,
       X_RC,          &x,
       Y_RC,          &y,
@@ -927,21 +586,15 @@ static void polygonGetValues(ResourceBundle *pRCB, DlElement *p)
       -1);
     xOffset = (int)width - (int)dlPolygon->object.width;
     yOffset = (int)height - (int)dlPolygon->object.height;
-    if(xOffset || yOffset) {
-	polygonScale(p, xOffset, yOffset);
-    }
+    if(xOffset || yOffset) polygonScale(p, xOffset, yOffset);
     xOffset = x - dlPolygon->object.x;
     yOffset = y - dlPolygon->object.y;
-    if(xOffset || yOffset) {
-	polygonMove(p, xOffset, yOffset);
-    }
-    calculateTheBoundingBox(dlPolygon);
+    if(xOffset || yOffset) polygonMove(p, xOffset, yOffset);
+    calculatePolygonBoundingBox(dlPolygon);
 }
 
 static void polygonSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlPolygon *dlPolygon = p->structure.polygon;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlPolygon->attr.clr),
-      -1);
+    medmGetValues(pRCB, CLR_RC, &(dlPolygon->attr.clr), -1);
 }

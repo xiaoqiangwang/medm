@@ -6,56 +6,29 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_DELETE 0
-#define DEBUG_LINUX 0
+/*
+ * GTK4/Cairo Valuator controller (original medmValuator.c filename).
+ */
 
 #include "medm.h"
-#include <Xm/MwmUtil.h>
+#include "cvtFast.h"
+#include <gio/gio.h>
+#include <ctype.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-#include <cvtFast.h>
-#ifdef __cplusplus
-	   }
-#endif
-
-typedef struct _MedmValuator {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
-    Record           *record;
-    int              oldIntegerValue;
-    int              fontIndex;
-} MedmValuator;
-
-static void valuatorDraw(XtPointer);
-static void valuatorUpdateGraphicalInfoCb(XtPointer cd);
-static void valuatorUpdateValueCb(XtPointer);
-static void valuatorDestroyCb(XtPointer);
-static void valuatorSetValue(MedmValuator *, double, Boolean force);
-static void valuatorRedrawValue(MedmValuator *, DisplayInfo *, Widget,
-  DlValuator *, double);
-static void handleValuatorExpose(Widget, XtPointer, XEvent *, Boolean *);
-static void valuatorGetRecord(XtPointer, Record **, int *);
+/* ================================================================== */
+/* Valuator                                                           */
+/* ================================================================== */
+static void valuatorGetLimits(DlElement *pE, DlLimits **ppL, char **pN);
 static void valuatorInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void valuatorSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void valuatorSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
 static void valuatorGetValues(ResourceBundle *pRCB, DlElement *p);
-static void handleValuatorRelease(Widget, XtPointer, XEvent *, Boolean *);
-static void valuatorGetLimits(DlElement *pE, DlLimits **ppL, char **pN);
+static void valuatorDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                                cairo_t *cr);
 
 static DlDispatchTable valuatorDlDispatchTable = {
     createDlValuator,
-    NULL,
+    controllerDestroy,
     executeDlValuator,
     hideDlValuator,
     writeDlValuator,
@@ -68,1364 +41,929 @@ static DlDispatchTable valuatorDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    controllerCleanup,
+    valuatorDrawElement
+};
 
-int valuatorFontListIndex(DlValuator *dlValuator)
+static int valuatorFontIndex(DlValuator *v)
 {
     int i;
-  /* More complicated calculation based on orientation, etc */
-    for(i = MAX_FONTS-1; i >=  0; i--) {
-	switch (dlValuator->direction) {
-	case UP:
-	case DOWN:
-	    switch(dlValuator->label) {
-	    case LABEL_NONE:
-	    case NO_DECORATIONS:
-		if((int)(.30*dlValuator->object.width) >=
-		  (fontTable[i]->max_bounds.width) )
-		  return(i);
-		break;
-	    case OUTLINE:
-	    case LIMITS:
-		if((int)(.20*dlValuator->object.width) >=
-		  (fontTable[i]->max_bounds.width) )
-		  return(i);
-		break;
-	    case CHANNEL:
-		if((int)(.10*dlValuator->object.width) >=
-		  (fontTable[i]->max_bounds.width) )
-		  return(i);
-		break;
-	    }
-	    break;
-	case RIGHT:
-	case LEFT:
-	    switch(dlValuator->label) {
-	    case LABEL_NONE:
-	    case NO_DECORATIONS:
-	    case OUTLINE:
-	    case LIMITS:
-		if((int)(.45*dlValuator->object.height) >=
-		  (fontTable[i]->ascent + fontTable[i]->descent) )
-		  return(i);
-		break;
-	    case CHANNEL:
-		if((int)(.32*dlValuator->object.height) >=
-		  (fontTable[i]->ascent + fontTable[i]->descent) )
-		  return(i);
-		break;
-	    }
-	    break;
-	}
+    for(i = MAX_FONTS - 1; i >= 0; i--) {
+        switch(v->direction) {
+        case UP:
+        case DOWN:
+            switch(v->label) {
+            case LABEL_NONE:
+            case NO_DECORATIONS:
+                if((int)(0.30 * v->object.width) >=
+                   fontTable[i]->max_bounds.width)
+                    return i;
+                break;
+            case OUTLINE:
+            case LIMITS:
+                if((int)(0.20 * v->object.width) >=
+                   fontTable[i]->max_bounds.width)
+                    return i;
+                break;
+            case CHANNEL:
+                if((int)(0.10 * v->object.width) >=
+                   fontTable[i]->max_bounds.width)
+                    return i;
+                break;
+            }
+            break;
+        case RIGHT:
+        case LEFT:
+            switch(v->label) {
+            case LABEL_NONE:
+            case NO_DECORATIONS:
+            case OUTLINE:
+            case LIMITS:
+                if((int)(0.45 * v->object.height) >=
+                   fontTable[i]->ascent + fontTable[i]->descent)
+                    return i;
+                break;
+            case CHANNEL:
+                if((int)(0.32 * v->object.height) >=
+                   fontTable[i]->ascent + fontTable[i]->descent)
+                    return i;
+                break;
+            }
+            break;
+        }
     }
-    return (0);
+    return 0;
 }
 
-void createValuatorRunTimeInstance(DisplayInfo *displayInfo,
-  DlElement *dlElement) {
-    MedmValuator *pv;
-    Arg args[25];
-    int i = 0, n = 0, heightDivisor = 0, scalePopupBorder = 0;
-    WidgetList children;
-    Cardinal numChildren;
-    DlValuator *dlValuator = dlElement->structure.valuator;
+typedef struct {
+    Boolean horizontal;
+    int childX, childY, childW, childH;
+    int shadowX, shadowY, shadowW, shadowH;
+    double tx, ty, tw, th;
+} ValuatorGeom;
 
-    if(!dlElement->widget) {
-	if(dlElement->data) {
-	    pv = (MedmValuator *)dlElement->data;
-	} else {
-	    pv = (MedmValuator *)malloc(sizeof(MedmValuator));
-	    dlElement->data = (void *)pv;
-	    if(pv == NULL) {
-		medmPrintf(1,"\nvaluatorCreateRunTimeInstance: "
-		  "Memory allocation error\n");
-		return;
-	    }
-	  /* Pre-initialize */
-	    pv->updateTask = NULL;
-	    pv->record = NULL;
-	    pv->dlElement = dlElement;
+static void valuatorGeometry(DlValuator *v, ValuatorGeom *g)
+{
+    int heightDivisor = 1, scalePopupBorder = 0;
+    int scale, ox, oy, ow, oh;
 
-	    pv->updateTask = updateTaskAddTask(displayInfo,
-	      &(dlValuator->object),
-	      valuatorDraw,
-	      (XtPointer)pv);
+    ox = (int)v->object.x;
+    oy = (int)v->object.y;
+    ow = (int)v->object.width;
+    oh = (int)v->object.height;
+    g->horizontal = (v->direction == LEFT || v->direction == RIGHT);
 
-	    if(pv->updateTask == NULL) {
-		medmPrintf(1,"\nvaluatorCreateRunTimeInstance: "
-		  "Memory allocation error\n");
-		free((char *)pv);
-		return;
-	    } else {
-		updateTaskAddDestroyCb(pv->updateTask,valuatorDestroyCb);
-		updateTaskAddNameCb(pv->updateTask,valuatorGetRecord);
-	    }
-	    pv->record = medmAllocateRecord(dlValuator->control.ctrl,
-	      valuatorUpdateValueCb,
-	      valuatorUpdateGraphicalInfoCb,
-	      (XtPointer) pv);
-	    pv->fontIndex = valuatorFontListIndex(dlValuator);
-	    drawWhiteRectangle(pv->updateTask);
-	}
-
-      /* From the valuator structure, we've got Valuator's specifics */
-	n = 0;
-	XtSetArg(args[n],XmNx,(Position)dlValuator->object.x); n++;
-	XtSetArg(args[n],XmNy,(Position)dlValuator->object.y); n++;
-	XtSetArg(args[n],XmNwidth,(Dimension)dlValuator->object.width); n++;
-	XtSetArg(args[n],XmNheight,(Dimension)dlValuator->object.height); n++;
-	XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-	XtSetArg(args[n],XmNforeground,
-	  displayInfo->colormap[dlValuator->control.clr]); n++;
-	XtSetArg(args[n],XmNbackground,
-	  displayInfo->colormap[dlValuator->control.bclr]); n++;
-	XtSetArg(args[n],XmNhighlightThickness,1); n++;
-	XtSetArg(args[n],XmNhighlightOnEnter,TRUE); n++;
-	switch(dlValuator->label) {
-	case LABEL_NONE: 		/* add in border for keyboard popup */
-	case NO_DECORATIONS:
-	    scalePopupBorder = BORDER_WIDTH;
-	    heightDivisor = 1;
-	    break;
-	case OUTLINE:
-	case LIMITS:
-	    scalePopupBorder = 0;
-	    heightDivisor = 2;
-	    break;
-	case CHANNEL:
-	    scalePopupBorder = 0;
-	    heightDivisor = 3;
-	    break;
-	}
-      /* Need to handle Direction */
-	switch (dlValuator->direction) {
-	case DOWN:
-	    XtSetArg(args[n],XmNorientation,XmVERTICAL); n++;
-	    XtSetArg(args[n],XmNprocessingDirection,XmMAX_ON_BOTTOM); n++;
-	    XtSetArg(args[n],XmNscaleWidth,dlValuator->object.width/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-	case UP:
-	    XtSetArg(args[n],XmNorientation,XmVERTICAL); n++;
-	    XtSetArg(args[n],XmNscaleWidth,dlValuator->object.width/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-	case LEFT:
-	    XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-	    XtSetArg(args[n],XmNprocessingDirection,XmMAX_ON_LEFT); n++;
-	    XtSetArg(args[n],XmNscaleHeight,dlValuator->object.height/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-	case RIGHT:
-	    XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-	    XtSetArg(args[n],XmNscaleHeight,dlValuator->object.height/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-	}
-
-      /* Add in Valuator as userData for valuator keyboard entry handling */
-	XtSetArg(args[n],XmNuserData,(XtPointer)pv); n++;
-	XtSetArg(args[n],XmNfontList,fontListTable[pv->fontIndex]); n++;
-	pv->dlElement->widget =  XtCreateWidget("valuator",
-	  xmScaleWidgetClass, displayInfo->drawingArea, args, n);
-
-      /* Update the limits to reflect current src's */
-	updatePvLimits(&dlValuator->limits);
-
-      /* Set virtual range */
-	n = 0;
-      /* The Valuator works with fixed values of these three parameters
-       * Only the labels are changed to reflect the actual numbers */
-	XtSetArg(args[n],XmNminimum,VALUATOR_MIN); n++;
-	XtSetArg(args[n],XmNmaximum,VALUATOR_MAX); n++;
-	XtSetArg(args[n],XmNscaleMultiple,VALUATOR_MULTIPLE_INCREMENT); n++;
-	XtSetValues(pv->dlElement->widget,args,n);
-
-      /* Get children of scale */
-	XtVaGetValues(pv->dlElement->widget,XmNnumChildren,&numChildren,
-	  XmNchildren,&children,NULL);
-
-      /* Change translations for scrollbar child of valuator */
-	for(i = 0; i < (int)numChildren; i++) {
-	    if(XtClass(children[i]) == xmScrollBarWidgetClass) {
-#if USE_DRAGDROP
-		XtOverrideTranslations(children[i],parsedTranslations);
-#endif
-	      /* Add event handler for Key/ButtonRelease which enables updates */
-		XtAddEventHandler(children[i],KeyReleaseMask|ButtonReleaseMask,
-		  False,handleValuatorRelease,
-		  (XtPointer)pv);
-	    }
-	}
-
-      /* Add the callbacks for update */
-	XtAddCallback(pv->dlElement->widget, XmNvalueChangedCallback,
-	  valuatorValueChanged,(XtPointer)pv);
-	XtAddCallback(pv->dlElement->widget, XmNdragCallback,
-	  valuatorValueChanged,(XtPointer)pv);
-
-      /* Add event handler for expose - forcing display of min/max and value
-       *   in own format */
-	XtAddEventHandler(pv->dlElement->widget,ExposureMask,
-	  False,handleValuatorExpose,
-	  (XtPointer)pv);
-
-      /* Add event handler for Key/ButtonRelease which enables updates */
-	XtAddEventHandler(pv->dlElement->widget,KeyReleaseMask|ButtonReleaseMask,
-	  False,handleValuatorRelease,
-	  (XtPointer)pv);
-    } else {
-      /* There is a widget */
-#if 1
-      /* KE: This is probably not necessary, but not sure */
-	DlObject *po = &(dlElement->structure.valuator->object);
-	XtVaSetValues(dlElement->widget,
-	  XmNx, (Position)po->x,
-	  XmNy, (Position)po->y,
-	  XmNwidth, (Dimension)po->width,
-	  XmNheight, (Dimension)po->height,
-	  NULL);
-#endif
-      /* This is necessary for PV Limits */
-	if (dlElement->data) {
-	  valuatorDraw((XtPointer)dlElement->data);
-	}
-    }
-}
-
-void createValuatorEditInstance(DisplayInfo *displayInfo,
-  DlElement *dlElement) {
-    Arg args[25];
-    int i = 0, n = 0, heightDivisor = 0, scalePopupBorder = 0;
-    Widget widget;
-    WidgetList children;
-    Cardinal numChildren;
-    DlValuator *dlValuator = dlElement->structure.valuator;
-
-  /* Update the limits to reflect current src's */
-    updatePvLimits(&dlValuator->limits);
-
-  /* From the valuator structure, we've got Valuator's specifics */
-    n = 0;
-    XtSetArg(args[n],XmNx,(Position)dlValuator->object.x); n++;
-    XtSetArg(args[n],XmNy,(Position)dlValuator->object.y); n++;
-    XtSetArg(args[n],XmNwidth,(Dimension)dlValuator->object.width); n++;
-    XtSetArg(args[n],XmNheight,(Dimension)dlValuator->object.height); n++;
-    XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-    XtSetArg(args[n],XmNforeground,(Pixel)
-      displayInfo->colormap[dlValuator->control.clr]); n++;
-    XtSetArg(args[n],XmNbackground,(Pixel)
-      displayInfo->colormap[dlValuator->control.bclr]); n++;
-    XtSetArg(args[n],XmNhighlightThickness,1); n++;
-    XtSetArg(args[n],XmNhighlightOnEnter,TRUE); n++;
-    switch(dlValuator->label) {
-    case LABEL_NONE: 		/* Add in border for keyboard popup */
+    switch(v->label) {
+    case LABEL_NONE:
     case NO_DECORATIONS:
-	scalePopupBorder = BORDER_WIDTH;
-	heightDivisor = 1;
-	break;
+        scalePopupBorder = BORDER_WIDTH;
+        heightDivisor = 1;
+        break;
     case OUTLINE:
     case LIMITS:
-	scalePopupBorder = 0;
-	heightDivisor = 2;
-	break;
+        scalePopupBorder = 0;
+        heightDivisor = 2;
+        break;
     case CHANNEL:
-	scalePopupBorder = 0;
-	heightDivisor = 3;
-	break;
-    }
-  /* Need to handle Direction */
-    switch (dlValuator->direction) {
-    case DOWN:
-      /* Override */
-	    XtSetArg(args[n],XmNorientation,XmVERTICAL); n++;
-	    XtSetArg(args[n],XmNprocessingDirection,XmMAX_ON_BOTTOM); n++;
-	    XtSetArg(args[n],XmNscaleWidth,dlValuator->object.width/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-    case UP:
-	XtSetArg(args[n],XmNorientation,XmVERTICAL); n++;
-	XtSetArg(args[n],XmNscaleWidth,dlValuator->object.width/heightDivisor
-	  - scalePopupBorder); n++;
-	break;
-    case LEFT:
-	    XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-	    XtSetArg(args[n],XmNprocessingDirection,XmMAX_ON_LEFT); n++;
-	    XtSetArg(args[n],XmNscaleHeight,dlValuator->object.height/heightDivisor
-	      - scalePopupBorder); n++;
-	    break;
-    case RIGHT:
-	XtSetArg(args[n],XmNorientation,XmHORIZONTAL); n++;
-	XtSetArg(args[n],XmNscaleHeight,dlValuator->object.height/heightDivisor
-	  - scalePopupBorder); n++;
-	break;
+        scalePopupBorder = 0;
+        heightDivisor = 3;
+        break;
     }
 
-    XtSetArg(args[n],XmNfontList,fontListTable[
-      valuatorFontListIndex(dlValuator)]); n++;
-    widget =  XtCreateWidget("valuator",
-      xmScaleWidgetClass, displayInfo->drawingArea, args, n);
+    if(g->horizontal)
+        scale = oh / heightDivisor - scalePopupBorder;
+    else
+        scale = ow / heightDivisor - scalePopupBorder;
+    if(scale < 0) scale = 0;
 
-    dlElement->widget = widget;
-
-#if DEBUG_LINUX
-    {
-	Dimension height,width;
-
-	XtVaGetValues(widget,XmNwidth,&width,XmNheight,&height,NULL);
-	print("createValuatorEditInstance(1): w=%d h=%d o.w=%d o.h=%d\n",
-	  width,height,
-	  (Dimension)dlValuator->object.width,
-	  (Dimension)dlValuator->object.height);
+    if(g->horizontal) {
+        g->childX = ox;
+        g->childY = oy + oh - scale;
+        g->childW = ow;
+        g->childH = scale;
+    } else {
+        g->childX = ox + ow - scale;
+        g->childY = oy;
+        g->childW = scale;
+        g->childH = oh;
     }
-#endif
+    /* XmScrollBar has highlightThickness 1; its 3D trough is drawn in the
+       remaining rectangle, with 2-pixel raised/depressed border. */
+    g->shadowX = g->childX + 1;
+    g->shadowY = g->childY + 1;
+    g->shadowW = g->childW - 2;
+    g->shadowH = g->childH - 2;
+    g->tx = g->shadowX + 2;
+    g->ty = g->shadowY + 2;
+    g->tw = g->shadowW - 4;
+    g->th = g->shadowH - 4;
+    if(g->tw < 0) g->tw = 0;
+    if(g->th < 0) g->th = 0;
+}
 
-  /* Get children of scale */
-    XtVaGetValues(widget,XmNnumChildren,&numChildren,
-      XmNchildren,&children,NULL);
+static void valuatorTrackRect(DlValuator *v, double *tx, double *ty,
+                              double *tw, double *th, Boolean *horizontal)
+{
+    ValuatorGeom g;
+    valuatorGeometry(v, &g);
+    *horizontal = g.horizontal;
+    *tx = g.tx;
+    *ty = g.ty;
+    *tw = g.tw;
+    *th = g.th;
+}
 
-  /* If in EDIT mode remove translations for children of valuator */
-    for(i = 0; i < (int)numChildren; i++)
-      XtUninstallTranslations(children[i]);
+static void valuatorFormatValue(double val, short prec, char *buf, size_t n)
+{
+    if(prec < 0) prec = 0;
+    if(prec > 17) prec = 17;
+    cvtDoubleToString(val, buf, (unsigned short)prec);
+    buf[n - 1] = '\0';
+}
 
-  /* If in EDIT mode add dlValuator as userData, and pass NULL in expose */
-    XtVaSetValues(widget,XmNuserData,(XtPointer)dlValuator,NULL);
+static double valuatorCurrentValue(DlElement *el, MedmController *pc)
+{
+    DlValuator *v = el ? el->structure.valuator : NULL;
+    if(pc && pc->localValueValid) return pc->localValue;
+    if(pc && pc->record && pc->record->connected) return pc->record->value;
+    return v ? v->limits.lopr : 0.0;
+}
 
-  /* Add event handler for expose - forcing display of min/max and value
-   *   in own format */
-    XtAddEventHandler(widget,ExposureMask,False,
-      (XtEventHandler)handleValuatorExpose,(XtPointer)NULL);
-
-  /* Add handlers */
-    addCommonHandlers(widget, displayInfo);
-
-    XtManageChild(widget);
-
-#if DEBUG_LINUX
-    {
-	Dimension height,width;
-
-	XtVaGetValues(widget,XmNwidth,&width,XmNheight,&height,NULL);
-	print("createValuatorEditInstance(2): w=%d h=%d o.w=%d o.h=%d\n",
-	  width,height,
-	  (Dimension)dlValuator->object.width,
-	  (Dimension)dlValuator->object.height);
+/* Return pointer position as a value fraction 0..1 in increasing-value
+   order (already accounting for LEFT/DOWN reversing the physical axis). */
+static double valuatorPointerFrac(DlValuator *v, double x, double y,
+                                  double tx, double ty, double tw, double th,
+                                  Boolean horizontal, double thumbLen)
+{
+    double frac;
+    if(horizontal) {
+        frac = (x - tx - thumbLen / 2.0) / MAX(1.0, tw - thumbLen);
+        if(v->direction == LEFT) frac = 1.0 - frac;
+    } else {
+        frac = 1.0 - (y - ty - thumbLen / 2.0) / MAX(1.0, th - thumbLen);
+        if(v->direction == DOWN) frac = 1.0 - frac;
     }
-#endif
-#if defined(linux) || defined(CYGWIN32)
-  /* Several versions of Motif for Linux change the width from what we
-     specified, so set it back */
-    XtVaSetValues(widget,
-      XmNwidth,(Dimension)dlValuator->object.width,
-      XmNheight,(Dimension)dlValuator->object.height,
-      NULL);
-#endif
-#if DEBUG_LINUX
-    {
-	Dimension height,width;
+    if(frac < 0.0) frac = 0.0;
+    if(frac > 1.0) frac = 1.0;
+    return frac;
+}
 
-	XtVaGetValues(widget,XmNwidth,&width,XmNheight,&height,NULL);
-	print("createValuatorEditInstance(3): w=%d h=%d o.w=%d o.h=%d\n",
-	  width,height,
-	  (Dimension)dlValuator->object.width,
-	  (Dimension)dlValuator->object.height);
+static void valuatorThumbGeometry(DlValuator *v, double value,
+                                  double tx, double ty, double tw, double th,
+                                  Boolean horizontal, double lo, double hi,
+                                  double *thumbLen, double *thumbPos)
+{
+    double trackLen = horizontal ? tw : th;
+    double len, frac = 0.0;
+    UNREFERENCED(tx);
+    UNREFERENCED(ty);
+
+    /* Motif XmScale default sliderSize is 30 pixels along the scale. */
+    len = MIN(30.0, trackLen);
+    if(len < 1.0) len = 1.0;
+    if(hi != lo) {
+        double raw = (value - lo) / (hi - lo);
+        /* MEDM maps the real value to an integer 0..1000000 XmScale value. */
+        int iValue = (int)(raw * (double)(VALUATOR_MAX - VALUATOR_MIN));
+        if(iValue < VALUATOR_MIN) iValue = VALUATOR_MIN;
+        if(iValue > VALUATOR_MAX) iValue = VALUATOR_MAX;
+        frac = (double)iValue /
+            (double)(VALUATOR_MAX - VALUATOR_MIN);
     }
-#endif
+    *thumbLen = len;
+    if(horizontal) {
+        if(v->direction == LEFT) frac = 1.0 - frac;
+    } else {
+        if(v->direction == UP) frac = 1.0 - frac;
+    }
+    /* Motif XmScrollBar rounds the slider offset to nearest pixel. */
+    *thumbPos = (double)(int)(frac * MAX(0.0, trackLen - len) + 0.5);
+}
+
+static void valuatorFillRect(cairo_t *cr, int x, int y, int w, int h,
+                             Pixel color)
+{
+    if(w <= 0 || h <= 0) return;
+    cairo_save(cr);
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+    medmSetSourcePixel(cr, color);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+/* Motif XmScale trough: depressed 2-pixel shadow with mitered corners. */
+static void valuatorDrawTrough(cairo_t *cr, int x, int y, int w, int h,
+                               Pixel trough, Pixel shade1, Pixel shade2)
+{
+    if(w < 4 || h < 4) {
+        valuatorFillRect(cr, x, y, MAX(0, w), MAX(0, h), trough);
+        return;
+    }
+    valuatorFillRect(cr, x + 2, y + 2, w - 4, h - 4, trough);
+    valuatorFillRect(cr, x, y, w, 1, shade2);
+    valuatorFillRect(cr, x, y + 1, w - 1, 1, shade2);
+    valuatorFillRect(cr, x, y + 2, 2, h - 3, shade2);
+    valuatorFillRect(cr, x, y + h - 1, 1, 1, shade2);
+    valuatorFillRect(cr, x + w - 1, y + 1, 1, 1, shade1);
+    valuatorFillRect(cr, x + w - 2, y + 2, 2, h - 4, shade1);
+    valuatorFillRect(cr, x + 2, y + h - 2, w - 2, 1, shade1);
+    valuatorFillRect(cr, x + 1, y + h - 1, w - 1, 1, shade1);
+}
+
+/* Motif XmScale slider (XmSHADOWED_BACKGROUND + XmETCHED_LINE). */
+static void valuatorDrawThumb(cairo_t *cr, int x, int y, int w, int h,
+                              Boolean horizontal, Pixel bg,
+                              Pixel shade1, Pixel shade2)
+{
+    int cx, cy;
+
+    if(w < 4 || h < 4) {
+        valuatorFillRect(cr, x, y, MAX(0, w), MAX(0, h), bg);
+        return;
+    }
+    valuatorFillRect(cr, x, y, w, h, bg);
+    valuatorFillRect(cr, x, y, w, 1, shade1);
+    valuatorFillRect(cr, x, y + 1, w - 1, 1, shade1);
+    valuatorFillRect(cr, x, y + 2, 2, h - 3, shade1);
+    valuatorFillRect(cr, x, y + h - 1, 1, 1, shade1);
+    valuatorFillRect(cr, x + w - 1, y + 1, 1, 1, shade2);
+    valuatorFillRect(cr, x + w - 2, y + 2, 2, h - 4, shade2);
+    valuatorFillRect(cr, x + 2, y + h - 2, w - 2, 1, shade2);
+    valuatorFillRect(cr, x + 1, y + h - 1, w - 1, 1, shade2);
+
+    if(horizontal) {
+        cx = x + w / 2;
+        valuatorFillRect(cr, cx - 1, y + 1, 1, h - 2, shade2);
+        valuatorFillRect(cr, cx, y + 1, 1, h - 2, shade1);
+    } else {
+        cy = y + h / 2;
+        valuatorFillRect(cr, x + 1, cy - 1, w - 1, 1, shade2);
+        valuatorFillRect(cr, x, cy, w - 1, 1, shade1);
+    }
+}
+
+static void valuatorDrawTextAt(cairo_t *cr, int fontIdx, int x, int y,
+                               const char *text, Pixel color)
+{
+    medmDrawText(cr, fontIdx, x, y, text, color);
+}
+
+static void valuatorDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                                cairo_t *cr)
+{
+    DlValuator *v = dlElement->structure.valuator;
+    MedmController *pc = controllerGet(dlElement);
+    DlObject *obj = &v->object;
+    ValuatorGeom g;
+    Pixel fg, bg, baseFg, shade1, shade2, trough;
+    Boolean real;
+    int fontIdx, ox, oy, ow, oh, ascent, descent, fontH;
+    double lo, hi, val, thumbLen, thumbPos;
+    char lobuf[64], hibuf[64], valbuf[64];
+
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    if(!controllerStateCheck(displayInfo, dlElement, pc, cr, &fg, &bg,
+                             alarmColor(0), NULL))
+        return;
+    baseFg = displayInfo->colormap ?
+        displayInfo->colormap[v->control.clr] : MEDM_RGB(0,0,0);
+    ox = (int)obj->x;
+    oy = (int)obj->y;
+    ow = (int)obj->width;
+    oh = (int)obj->height;
+
+    /* XmScale background (no outer bevel). */
+    valuatorFillRect(cr, ox, oy, ow, oh, bg);
+
+    valuatorGeometry(v, &g);
+    medmMotifShades(bg, &shade1, &shade2);
+    trough = medmMotifSelect(bg);
+
+    if(g.shadowW >= 4 && g.shadowH >= 4) {
+        valuatorDrawTrough(cr, g.shadowX, g.shadowY, g.shadowW, g.shadowH,
+                           trough, shade1, shade2);
+    }
+    if(g.tw >= 1.0 && g.th >= 1.0 &&
+       g.childW >= 1 && g.childH >= 1) {
+        real = (displayInfo->traversalMode == DL_EXECUTE) &&
+               pc != NULL && pc->record != NULL;
+        if(real) {
+            lo = v->limits.lopr;
+            hi = v->limits.hopr;
+            val = valuatorCurrentValue(dlElement, pc);
+        } else {
+            /* Edit-mode scale has default XmScale value 0, min 0. */
+            lo = 0.0;
+            hi = 1.0;
+            val = 0.0;
+        }
+        valuatorThumbGeometry(v, val, g.tx, g.ty, g.tw, g.th, g.horizontal,
+                              lo, hi, &thumbLen, &thumbPos);
+        {
+            int tsx, tsy, tsw, tsh;
+            if(g.horizontal) {
+                tsx = (int)g.tx + (int)thumbPos;
+                tsy = (int)g.ty;
+                tsw = (int)thumbLen;
+                tsh = (int)g.th;
+            } else {
+                tsx = (int)g.tx;
+                tsy = (int)g.ty + (int)thumbPos;
+                tsw = (int)g.tw;
+                tsh = (int)thumbLen;
+            }
+            valuatorDrawThumb(cr, tsx, tsy, tsw, tsh, g.horizontal, bg,
+                              shade1, shade2);
+        }
+    }
+
+    if(v->label == LABEL_NONE || v->label == NO_DECORATIONS) return;
+
+    real = (displayInfo->traversalMode == DL_EXECUTE) &&
+           pc != NULL && pc->record != NULL;
+    fontIdx = valuatorFontIndex(v);
+    ascent = medmFontAscent(fontIdx);
+    descent = medmFontDescent(fontIdx);
+    fontH = ascent + descent;
+
+    if(real) {
+        double lower, upper;
+        short precision;
+        if(v->direction == LEFT || v->direction == DOWN) {
+            lower = v->limits.hopr;
+            upper = v->limits.lopr;
+        } else {
+            lower = v->limits.lopr;
+            upper = v->limits.hopr;
+        }
+        precision = MAX(0, v->limits.prec);
+        if(precision > 17) precision = 17;
+        valuatorFormatValue(lower, precision, lobuf, sizeof(lobuf));
+        valuatorFormatValue(upper, precision, hibuf, sizeof(hibuf));
+    } else {
+        valuatorFormatValue(0.0, 0, lobuf, sizeof(lobuf));
+        valuatorFormatValue(0.0, 0, hibuf, sizeof(hibuf));
+    }
+
+    if(g.horizontal) {
+        int useableHeight = oh - g.childH;
+        int startY = useableHeight - descent;
+        int tw;
+
+        valuatorFillRect(cr, ox, oy, ow, useableHeight, bg);
+        tw = medmTextWidth(fontIdx, lobuf);
+        valuatorFillRect(cr, ox + 2, oy + MAX(1, startY - ascent),
+                         tw, fontH, bg);
+        valuatorDrawTextAt(cr, fontIdx, ox + 2, oy + startY, lobuf, baseFg);
+        tw = medmTextWidth(fontIdx, hibuf);
+        {
+            int startX = ow - tw - 2;
+            valuatorFillRect(cr, ox + startX, oy + MAX(1, startY - ascent),
+                             tw, fontH, bg);
+            valuatorDrawTextAt(cr, fontIdx, ox + startX, oy + startY,
+                               hibuf, baseFg);
+        }
+        if(v->label == CHANNEL && v->control.ctrl[0]) {
+            valuatorDrawTextAt(cr, fontIdx, ox + 2, oy + ascent + 2,
+                               v->control.ctrl, baseFg);
+        }
+        if(real && (v->label == LIMITS || v->label == CHANNEL)) {
+            short precision;
+            int tw, startX, startYv;
+            if(v->limits.prec >= 0) {
+                precision = v->limits.prec;
+                if(precision > 17) precision = 17;
+            } else {
+                precision = 0;
+            }
+            val = valuatorCurrentValue(dlElement, pc);
+            valuatorFormatValue(val, precision, valbuf, sizeof(valbuf));
+            tw = medmTextWidth(fontIdx, valbuf);
+            startX = ow / 2 - tw / 2;
+            startYv = useableHeight - descent;
+            valuatorFillRect(cr, ox + ow / 3, oy + startYv - ascent,
+                             ow / 3, fontH, bg);
+            valuatorDrawTextAt(cr, fontIdx, ox + startX, oy + startYv,
+                               valbuf, fg);
+        }
+    } else {
+        int useableWidth = ow - g.childW;
+        int upperY;
+        int tw, startX, startY;
+
+        valuatorFillRect(cr, ox, oy, useableWidth, oh, bg);
+        tw = medmTextWidth(fontIdx, lobuf);
+        startX = MAX(1, useableWidth - tw);
+        startY = oh - descent - 3;
+        valuatorFillRect(cr, ox + startX, oy + MAX(1, startY - ascent),
+                         tw, fontH, bg);
+        valuatorDrawTextAt(cr, fontIdx, ox + startX, oy + startY,
+                           lobuf, baseFg);
+        tw = medmTextWidth(fontIdx, hibuf);
+        startX = MAX(1, useableWidth - tw);
+        if(v->label == CHANNEL)
+            upperY = (int)(1.3 * fontH + ascent);
+        else
+            upperY = ascent + 3;
+        valuatorFillRect(cr, ox + startX, oy + MAX(1, upperY - ascent),
+                         tw, fontH, bg);
+        valuatorDrawTextAt(cr, fontIdx, ox + startX, oy + upperY,
+                           hibuf, baseFg);
+        if(v->label == CHANNEL && v->control.ctrl[0]) {
+            tw = medmTextWidth(fontIdx, v->control.ctrl);
+            startX = MAX(1, useableWidth - tw);
+            valuatorDrawTextAt(cr, fontIdx, ox + startX, oy + ascent + 2,
+                               v->control.ctrl, baseFg);
+        }
+        if(real && (v->label == LIMITS || v->label == CHANNEL)) {
+            short precision;
+            int tw, startXv, startYv;
+            if(v->limits.prec >= 0) {
+                precision = v->limits.prec;
+                if(precision > 17) precision = 17;
+            } else {
+                precision = 0;
+            }
+            val = valuatorCurrentValue(dlElement, pc);
+            valuatorFormatValue(val, precision, valbuf, sizeof(valbuf));
+            tw = medmTextWidth(fontIdx, valbuf);
+            startXv = MAX(1, useableWidth - tw);
+            startYv = (oh + ascent) / 2;
+            valuatorFillRect(cr, ox, oy + MAX(1, startYv - ascent),
+                             useableWidth, fontH, bg);
+            valuatorDrawTextAt(cr, fontIdx, ox + startXv, oy + startYv,
+                               valbuf, fg);
+        }
+    }
 }
 
 void executeDlValuator(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Don't do anyting if the element is hidden */
-    if(dlElement->hidden) return;
+    DlValuator *v;
 
+    if(!displayInfo || !dlElement) return;
+    v = dlElement->structure.valuator;
+    if(dlElement->hidden) return;
+    updatePvLimits(&v->limits);
     if(displayInfo->traversalMode == DL_EXECUTE) {
-	createValuatorRunTimeInstance(displayInfo, dlElement);
-    } else if(displayInfo->traversalMode == DL_EDIT) {
-	if(dlElement->widget) {
-	    XtDestroyWidget(dlElement->widget);
-	    dlElement->widget = 0;
-	}
-	createValuatorEditInstance(displayInfo, dlElement);
+        controllerCreate(displayInfo, dlElement, v->control.ctrl, True);
+        dlElement->updateType = DYNAMIC_GRAPHIC;
+    } else {
+        dlElement->updateType = STATIC_GRAPHIC;
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlValuator(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void valuatorUpdateValueCb(XtPointer cd) {
-    MedmValuator *pv = (MedmValuator *) ((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pv->updateTask);
+static void valuatorApplyValue(DisplayInfo *di, MedmController *pc,
+                               double value, double lo, double hi)
+{
+    if(!pc || !pc->record) return;
+    if(value < lo) value = lo;
+    if(value > hi) value = hi;
+    pc->localValueValid = True;
+    pc->localValue = value;
+    medmSendDouble(pc->record, value);
+    if(di) medmRequestRedraw(di);
 }
 
-static void valuatorDraw(XtPointer cd) {
-    MedmValuator *pv = (MedmValuator *)cd;
-    Record *pr = pv->record;
-    DlElement *dlElement = pv->dlElement;
-    DlValuator *dlValuator = dlElement->structure.valuator;
-    Boolean dummy;
-    Widget widget = dlElement->widget;
+void valuatorPress(DisplayInfo *di, DlElement *el, double x, double y,
+                          GdkModifierType state)
+{
+    DlValuator *v = el->structure.valuator;
+    MedmController *pc = controllerGet(el);
+    Boolean horizontal;
+    double tx, ty, tw, th, lo, hi, range, current, thumbLen, thumbPos;
+    double tx0, ty0, tw0, th0, center;
 
-#if DEBUG_DELETE
-    print("valuatorDraw: connected=%s readAccess=%s value=%g\n",
-      pr->connected?"Yes":"No",pr->readAccess?"Yes":"No",pr->value);
-#endif
-
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
-
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-	    if(widget) {
-		addCommonHandlers(widget, pv->updateTask->displayInfo);
-		XtManageChild(widget);
-#if defined(linux) || defined(CYGWIN32)
-	      /* Several version of Motif for Linux change the width from what we
-		 specified, so set it back */
-		XtVaSetValues(widget,
-		  XmNwidth,(Dimension)dlValuator->object.width,
-		  XmNheight,(Dimension)dlValuator->object.height,
-		  NULL);
-#endif
-	    } else {
-		return;
-	    }
-
-	  /* Valuator is only controller/monitor which can have
-             updates disabled */
-	    if(dlValuator->enableUpdates) {
-		valuatorSetValue(pv,pr->value,True);
-		{
-		    XExposeEvent event;
-		    event.count = 0;
-		    handleValuatorExpose(widget,(XtPointer)pv,
-		      (XEvent *)&event, &dummy);
-		}
-	    }
-	    if(pr->writeAccess)
-	      XDefineCursor(display,XtWindow(widget),rubberbandCursor);
-	    else
-	      XDefineCursor(display,XtWindow(widget),noWriteAccessCursor);
-	} else {
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pv->updateTask);
-	}
+    if(!pc || !pc->record || !pc->record->connected ||
+       !pc->record->writeAccess) return;
+    valuatorTrackRect(v, &tx, &ty, &tw, &th, &horizontal);
+    lo = v->limits.lopr;
+    hi = v->limits.hopr;
+    range = hi - lo;
+    if(range == 0.0) return;
+    current = valuatorCurrentValue(el, pc);
+    valuatorThumbGeometry(v, current, tx, ty, tw, th, horizontal,
+                          lo, hi, &thumbLen, &thumbPos);
+    if(horizontal) {
+        tx0 = tx + thumbPos;
+        ty0 = ty;
+        tw0 = thumbLen;
+        th0 = th;
+        center = tx0 + thumbLen / 2.0;
     } else {
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pv->updateTask);
+        tx0 = tx;
+        ty0 = ty + thumbPos;
+        tw0 = tw;
+        th0 = thumbLen;
+        center = ty0 + thumbLen / 2.0;
     }
-}
-
-static void valuatorUpdateGraphicalInfoCb(XtPointer cd) {
-    Record *pr = (Record *) cd;
-    MedmValuator *pv = (MedmValuator *) pr->clientData;
-    DlValuator *dlValuator = pv->dlElement->structure.valuator;
-    Widget widget = pv->dlElement->widget;
-    XcVType hopr, lopr;
-    //XcVType val;
-    short precision = 0;
-
-    switch (pr->dataType) {
-    case DBF_STRING :
-	medmPostMsg(1,"valuatorUpdateGraphicalInfoCb:\n"
-	  "  Illegal channel type for %s\n"
-	  "  Cannot attach valuator\n",
-	  dlValuator->control.ctrl);
-	return;
-    case DBF_ENUM :
-    case DBF_CHAR :
-    case DBF_INT :
-    case DBF_LONG :
-    case DBF_FLOAT :
-    case DBF_DOUBLE :
-	hopr.fval = (float) pr->hopr;
-	lopr.fval = (float) pr->lopr;
-	//val.fval = (float) pr->value;
-	precision = pr->precision;
-	break;
-    default :
-	hopr.fval = 0;
-	lopr.fval = 0;
-	medmPostMsg(1,"valuatorUpdateGraphicalInfoCb:\n"
-	  "  Unknown channel type for %s\n"
-	  "  Cannot attach valuator\n",
-	  dlValuator->control.ctrl);
-	break;
+    pc->updatesDisabled = True;
+    if(x >= tx0 && x < tx0 + tw0 && y >= ty0 && y < ty0 + th0) {
+        /* Inside thumb: begin drag preserving grab offset like XmScale. */
+        double pointerFrac = valuatorPointerFrac(v, x, y, tx, ty, tw, th,
+                                                 horizontal, thumbLen);
+        double currentFrac = (current - lo) / range;
+        pc->dragging = True;
+        pc->dragOffsetFrac = pointerFrac - currentFrac;
+        pc->pressValue = current;
+        return;
     }
-    if((hopr.fval == 0.0) && (lopr.fval == 0.0)) {
-	hopr.fval += 1.0;
-    }
-    if(widget != NULL) {
-      /* Set Channel and User limits (if apparently not set yet) */
-	dlValuator->limits.loprChannel = lopr.fval;
-	if(dlValuator->limits.loprSrc != PV_LIMITS_USER &&
-	  dlValuator->limits.loprUser == LOPR_DEFAULT) {
-	    dlValuator->limits.loprUser = lopr.fval;
-	}
-	dlValuator->limits.hoprChannel = hopr.fval;
-	if(dlValuator->limits.hoprSrc != PV_LIMITS_USER &&
-	  dlValuator->limits.hoprUser == HOPR_DEFAULT) {
-	    dlValuator->limits.hoprUser = hopr.fval;
-	}
-	dlValuator->limits.precChannel = precision;
-	if(dlValuator->limits.precSrc != PV_LIMITS_USER &&
-	  dlValuator->limits.precUser == PREC_DEFAULT) {
-	    dlValuator->limits.precUser = precision;
-	}
-
-      /* Set values in the dlValuator if src is Channel */
-	if(dlValuator->limits.loprSrc == PV_LIMITS_CHANNEL) {
-	    dlValuator->limits.lopr = lopr.fval;
-	}
-	if(dlValuator->limits.hoprSrc == PV_LIMITS_CHANNEL) {
-	    dlValuator->limits.hopr = hopr.fval;
-	}
-	if(dlValuator->limits.precSrc == PV_LIMITS_CHANNEL) {
-	    dlValuator->limits.prec = precision;
-	}
-	valuatorRedrawValue(pv,
-	  pv->updateTask->displayInfo,pv->dlElement->widget,
-	  pv->dlElement->structure.valuator, pv->record->value);
-    }
-}
-
-static void valuatorDestroyCb(XtPointer cd) {
-    MedmValuator *pv = (MedmValuator *) cd;
-    if(pv) {
-	medmDestroyRecord(pv->record);
-	if(pv->dlElement) pv->dlElement->data = NULL;
-	free((char *)pv);
-    }
-    return;
-}
-
-static void handleValuatorExpose(Widget w, XtPointer clientData,
-  XEvent *pEvent, Boolean *continueToDispatch)
-{
-    XExposeEvent *event = (XExposeEvent *)pEvent;
-    MedmValuator *pv = NULL;
-    DlValuator *dlValuator;
-    unsigned long foreground, background;
-    Dimension scaleWidth, scaleHeight;
-    int useableWidth, useableHeight, textWidth, startX, startY;
-    //int textHeight;
-    int nChars;
-    XFontStruct *font;
-    char stringValue[40];
-    unsigned long gcValueMask;
-    XGCValues gcValues;
-    DisplayInfo *displayInfo;
-    GC gc;
-    double lower = 0., upper = 0.;
-    char *localTitle;
-    short precision;
-
-    UNREFERENCED(continueToDispatch);
-
-    if(event->count > 0) return;
-
-    if(clientData) {
-      /* Then valid controllerData exists */
-        //Record *pr;
-
-	pv = (MedmValuator *)clientData;
-	//pr = pv->record;
-	displayInfo = pv->updateTask->displayInfo;
-	dlValuator = pv->dlElement->structure.valuator;
-	switch (dlValuator->direction) {
-	case RIGHT:
-	case UP:
-	    lower = dlValuator->limits.lopr;
-	    upper = dlValuator->limits.hopr;
-	    break;
-	case LEFT:
-	case DOWN:
-	    lower = dlValuator->limits.hopr;
-	    upper = dlValuator->limits.lopr;
-	    break;
-	}
-	precision = MAX(0,dlValuator->limits.prec);
-	localTitle = dlValuator->control.ctrl;
-    } else {
-      /* No controller data, therefore userData = dlValuator */
-      /* KE: (Probably) means we are in EDIT mode
-       *   Might be better to branch on that */
-	XtVaGetValues(w,XmNuserData,&dlValuator,NULL);
-	if(dlValuator == NULL) return;
-	lower = 0.0;
-	upper = 0.0;
-	precision = 0;
-	localTitle = dlValuator->control.ctrl;
-	displayInfo = dmGetDisplayInfoFromWidget(w);
-    }
-    if(!displayInfo) return;
-    gc = displayInfo->gc;
-
-  /* Since XmScale doesn't really do the right things, we'll do it by hand */
-    if(dlValuator->label == LABEL_NONE || dlValuator->label == NO_DECORATIONS) {
-	return;
-    }
-
-    foreground = displayInfo->colormap[dlValuator->control.clr];
-    background = displayInfo->colormap[dlValuator->control.bclr];
-    font = fontTable[valuatorFontListIndex(dlValuator)];
-    //textHeight = font->ascent + font->descent;
-
-    gcValueMask = GCForeground | GCFont | GCBackground | GCFunction;
-    gcValues.function = GXcopy;
-    gcValues.foreground = foreground;
-    gcValues.background = background;
-    gcValues.font = font->fid;
-    XChangeGC(display, gc, gcValueMask, &gcValues);
-#if 0
-  /* KE: This interferes with updates.  If it is necessary, it
-     needs to be done right. */
-    XSetClipOrigin(display,gc,0,0);
-    XSetClipMask(display,gc,None);
-#endif
-
-  /* KE: Value can be received before the graphical info
-   *   Set precision to 0 if it is still -1 from initialization */
-    if(precision < 0) precision = 0;
-  /* Convert bad values of precision to high precision */
-    if(precision > 17) precision = 17;
-    switch (dlValuator->direction) {
-    case DOWN:
-    case UP:
-	XtVaGetValues(w,XmNscaleWidth,&scaleWidth,NULL);
-	useableWidth = dlValuator->object.width - scaleWidth;
-	if(dlValuator->label == OUTLINE || dlValuator->label == LIMITS
-	  || dlValuator->label == CHANNEL) {
-	  /* Erase all of the background */
-	    XSetForeground(display,gc,background);
-	    XFillRectangle(display,XtWindow(w),gc,
-	      0,0,useableWidth,dlValuator->object.height);
-	  /* Lower */
-	    cvtDoubleToString(lower,stringValue,precision);
-	    
-		nChars = strlen(stringValue);
-		textWidth = XTextWidth(font,stringValue,nChars);
-		startX = MAX(1,useableWidth - textWidth);
-		startY = dlValuator->object.height - font->descent - 3;
-		XSetForeground(display,gc,background);
-		XFillRectangle(display,XtWindow(w),gc,
-		  startX,MAX(1,startY-font->ascent),
-		  textWidth,font->ascent+font->descent);
-		XSetForeground(display,gc,foreground);
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  stringValue,nChars);
-	    
-	  /* Upper */
-	    cvtDoubleToString(upper,stringValue,precision);
-	    
-		nChars = strlen(stringValue);
-		textWidth = XTextWidth(font,stringValue,nChars);
-		startX = MAX(1,useableWidth - textWidth);
-		if(dlValuator->label == CHANNEL) {
-		  /* need room for label above */
-		    startY = (int) (1.3*(font->ascent + font->descent)
-		      + font->ascent);
-		} else {
-		    startY = font->ascent + 3;
-		}
-		XSetForeground(display,gc,background);
-		XFillRectangle(display,XtWindow(w),gc,
-		  startX,MAX(1,startY-font->ascent),
-		  textWidth,font->ascent+font->descent);
-		XSetForeground(display,gc,foreground);
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  stringValue,nChars);
-	    
-	}
-	if(dlValuator->label == CHANNEL) {
-	  /* TITLE */
-	    if(localTitle != NULL) {
-		nChars = strlen(localTitle);
-		textWidth = XTextWidth(font,localTitle,nChars);
-		startX = MAX(1,useableWidth - textWidth);
-		startY = font->ascent + 2;
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  localTitle,nChars);
-	    }
-	}
-	break;
-
-    case LEFT:
-    case RIGHT:
-	XtVaGetValues(w,XmNscaleHeight,&scaleHeight,NULL);
-	useableHeight = dlValuator->object.height - scaleHeight;
-
-	if(dlValuator->label == OUTLINE || dlValuator->label == LIMITS
-	  || dlValuator->label == CHANNEL) {
-	  /* Erase all of the background */
-	    XSetForeground(display,gc,background);
-	    XFillRectangle(display,XtWindow(w),gc,
-	      0,0,dlValuator->object.width,useableHeight);
-	  /* Lower */
-	    cvtDoubleToString(lower,stringValue,precision);
-	    
-		nChars = strlen(stringValue);
-		textWidth = XTextWidth(font,stringValue,nChars);
-		startX = 2;
-	      /* NB: descent=0 for #s */
-		startY = useableHeight - font->descent;
-		XSetForeground(display,gc,background);
-		XFillRectangle(display,XtWindow(w),gc,
-		  startX,MAX(1,startY-font->ascent),
-		  textWidth,font->ascent+font->descent);
-		XSetForeground(display,gc,foreground);
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  stringValue,nChars);
-	    
-	  /* Upper */
-	    cvtDoubleToString(upper,stringValue,precision);
-	    
-		nChars = strlen(stringValue);
-		textWidth = XTextWidth(font,stringValue,nChars);
-		startX = dlValuator->object.width - textWidth - 2;
-		startY = useableHeight - font->descent;
-		XSetForeground(display,gc,background);
-		XFillRectangle(display,XtWindow(w),gc,
-		  startX,MAX(1,startY-font->ascent),
-		  textWidth,font->ascent+font->descent);
-		XSetForeground(display,gc,foreground);
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  stringValue,nChars);
-	    
-	}
-	if(dlValuator->label == CHANNEL) {
-	  /* TITLE */
-	    if(localTitle != NULL) {
-		nChars = strlen(localTitle);
-		textWidth = XTextWidth(font,localTitle,nChars);
-		startX = 2;
-		startY = font->ascent + 2;
-		XDrawString(display,XtWindow(w),gc,startX,startY,
-		  localTitle,nChars);
-	    }
-	}
-	break;
-    }
-    if(clientData != NULL) {
-      /* Real data */
-	valuatorRedrawValue(pv,
-	  pv->updateTask->displayInfo,pv->dlElement->widget,
-	  pv->dlElement->structure.valuator, pv->record->value);
-
-
-    } else {
-      /* Fake data */
-	valuatorRedrawValue(NULL,displayInfo,w,dlValuator,0.0);
-    }
-}
-
-/*
- * Set value (with implicit redraw of value) for valuator
- */
-static void valuatorSetValue(MedmValuator *pv, double forcedValue,
-  Boolean force)
-{
-    int iValue;
-    double dValue;
-    DlValuator *dlValuator = pv->dlElement->structure.valuator;
-    Record *pr = pv->record;
-
-    if(dlValuator->limits.hopr != dlValuator->limits.lopr) {
-	if(force)
-	  dValue = forcedValue;
-	else
-	  dValue = pr->value;
-
-      /* Update scale widget */
-	iValue = (int) (VALUATOR_MIN + ((dValue - dlValuator->limits.lopr)
-	  /(dlValuator->limits.hopr - dlValuator->limits.lopr))
-	  *((double)(VALUATOR_MAX - VALUATOR_MIN)));
-	pv->oldIntegerValue = iValue;
-	XtVaSetValues(pv->dlElement->widget,XmNvalue,iValue,NULL);
-	valuatorRedrawValue(pv,pv->updateTask->displayInfo,
-	  pv->dlElement->widget,
-	  pv->dlElement->structure.valuator,dValue);
-    }
-}
-
-/*
- * Redraw value for valuator
- */
-static void valuatorRedrawValue(MedmValuator *pv, DisplayInfo *displayInfo,
-  Widget w, DlValuator *dlValuator, double value)
-{
-    unsigned long foreground, background;
-    Dimension scaleWidth, scaleHeight;
-    int useableWidth = 0, useableHeight = 0, textWidth = 0, 
-      startX = 0, startY = 0;
-    //int textHeight = 0;
-    int nChars;
-    XFontStruct *font;
-    char stringValue[40];
-    unsigned long gcValueMask;
-    XGCValues gcValues;
-    short precision;
-    int x = 0, y = 0, height = 0, width = 0;
-    GC gc;
-
-  /* Return if no window for widget yet, or if displayInfo == NULL, or ... */
-    if(XtWindow(w) == (Window)NULL || displayInfo == (DisplayInfo *)NULL ||
-      dlValuator == (DlValuator *)NULL || pv == NULL) return;
-
-  /* Simply return if no value to render */
-    if(!(dlValuator->label == LIMITS || dlValuator->label == CHANNEL)) return;
-
-    foreground = displayInfo->colormap[dlValuator->control.clr];
-    background = displayInfo->colormap[dlValuator->control.bclr];
-    if(dlValuator->limits.prec >= 0) {
-	precision = dlValuator->limits.prec;
-	font = fontTable[pv->fontIndex];
-	if(dlValuator->clrmod == ALARM) {
-	    pv->record->monitorSeverityChanged = True;
-	    foreground = alarmColor(pv->record->severity);
-	}
-    } else {
-	precision = 0;
-	font = fontTable[valuatorFontListIndex(dlValuator)];
-    }
-
-    //textHeight = font->ascent + font->descent;
-  /* Convert bad values of precision to high precision */
-    if(precision < 0 || precision > 17) precision=17;
-    cvtDoubleToString(value,stringValue,precision);
-    nChars = strlen(stringValue);
-
-    switch (dlValuator->direction) {
-    case DOWN:
-    case UP:
-	XtVaGetValues(w, XmNscaleWidth,&scaleWidth, NULL);
-	useableWidth = dlValuator->object.width - scaleWidth;
-	textWidth = XTextWidth(font,stringValue,nChars);
-	startX = MAX(1,useableWidth - textWidth);
-	startY = (dlValuator->object.height + font->ascent)/2;
-
-	x =  0;
-	y =  MAX(1,startY - font->ascent);
-	width = useableWidth;
-	height = font->ascent+font->descent;
-	break;
-    case LEFT:
-    case RIGHT:
-	XtVaGetValues(w,XmNscaleHeight,&scaleHeight,NULL);
-	useableHeight = dlValuator->object.height - scaleHeight;
-	textWidth = XTextWidth(font,stringValue,nChars);
-	startX = dlValuator->object.width/2 - textWidth/2;
-	startY = useableHeight - font->descent;
-
-	x = dlValuator->object.width/3,
-	  y = startY - font->ascent,
-	  width = dlValuator->object.width/3,
-	  height = font->ascent+font->descent;
-	break;
-    }  /* end switch() */
-
-  /* Set up the graphic context */
-    gcValueMask = GCForeground | GCFont | GCFunction;
-    gcValues.function = GXcopy;
-    gcValues.foreground = background;
-    gcValues.font = font->fid;
-    gc = XCreateGC(display, XtWindow(w), gcValueMask, &gcValues);
-  /* Eliminate events that we do not handle anyway */
-    XSetGraphicsExposures(display, gc, False);
-  /* Fill the background */
-    XFillRectangle(display, XtWindow(w), gc, x, y, width, height);
-  /* Draw the string */
-    XSetForeground(display, gc, foreground);
-    XDrawString(display, XtWindow(w), gc,
-      startX, startY, stringValue, nChars);
-    XFreeGC(display, gc);
-}
-
-/*
- * Thanks to complicated valuator interactions, need to rely on
- *    Key/ButtonRelease events to re-enable updates for dlValuator display
- */
-static void handleValuatorRelease(Widget w, XtPointer passedData, XEvent *event,
-  Boolean *continueToDispatch)
-{
-    MedmValuator *pv = (MedmValuator *) passedData;
-    DlValuator *dlValuator = pv->dlElement->structure.valuator;
-
-    UNREFERENCED(continueToDispatch);
-
-    switch(event->type) {
-    case ButtonRelease:
-    case KeyRelease:
-	dlValuator->enableUpdates = True;
-	updateTaskMarkUpdate(pv->updateTask);
-      /* Don't reset ->dragging: let valuatorValueChanged() do that */
-	break;
-    }
-}
-
-static void precisionToggleChangedCallback(Widget w, XtPointer clientData,
-  XtPointer cbs)
-{
-    Widget widget;
-    long value;
-    MedmValuator *pv;
-    XmToggleButtonCallbackStruct *call_data =
-      (XmToggleButtonCallbackStruct *)cbs;
-
-  /* Only respond to the button actually set */
-    if(call_data->event && call_data->set) {
-	value = (long)clientData;
-	XtVaGetValues(w,XmNuserData,&pv,NULL);
-      /* Set the prec field in the valuator data structure, and update
-       *    the valuator (scale) resources */
-	if(pv) {
-	    pv->dlElement->structure.valuator->dPrecision =
-	      pow(10.,(double)value);
-	}
-      /* Destroy the popup
-       * Hierarchy = TB<-RB<-Frame<-SelectionBox<-Dialog */
-	widget = w;
-	while(XtClass(widget) != xmDialogShellWidgetClass) {
-	    widget = XtParent(widget);
-	}
-	XtDestroyWidget(widget);
-    }
-}
-
-/*
- * Text field processing callback
- */
-static void precTextFieldActivateCallback(Widget w, XtPointer cd, XtPointer cbs)
-{
-    DlValuator *dlValuator = (DlValuator *) cd;
-    char *stringValue;
-    Widget widget;
-
-    UNREFERENCED(cbs);
-
-    stringValue = XmTextFieldGetString(w);
-    dlValuator->dPrecision = atof(stringValue);
-    XtFree(stringValue);
-
-  /* Destroy the popup
-   * Hierarchy = TB<-RB<-Frame<-SelectionBox<-Dialog */
-    widget = w;
-    while(XtClass(widget) != xmDialogShellWidgetClass) {
-	widget = XtParent(widget);
-    }
-    XtDestroyWidget(widget);
-}
-
-/*
- * Text field losing focus callback
- */
-static void precTextFieldLosingFocusCallback(Widget w, XtPointer cd,
-  XtPointer cbs)
-{
-    DlValuator *dlValuator = (DlValuator *) cd;
-    char string[MAX_TOKEN_LENGTH];
-    int tail;
-
-    UNREFERENCED(cbs);
-
-  /* Losing focus - make sure that the text field remains accurate
-   *   wrt dlValuator */
-    sprintf(string,"%f",dlValuator->dPrecision);
-  /* Strip trailing zeroes */
-    tail = strlen(string);
-    while(string[--tail] == '0') string[tail] = '\0';
-    XmTextFieldSetString(w,string);
-}
-
-static void keyboardDialogCallback(Widget w, XtPointer clientData,
-  XtPointer callbackStruct)
-{
-    XmSelectionBoxCallbackStruct *call_data =
-      (XmSelectionBoxCallbackStruct *)callbackStruct;
-
-    switch(call_data->reason) {
-    case XmCR_OK: {
-	MedmValuator *pv = (MedmValuator *)clientData;
-	Record *pr = pv->record;
-	double value;
-	char *stringValue;
-
-	if(pv == NULL) return;
-
-	XmStringGetLtoR(call_data->value,XmFONTLIST_DEFAULT_TAG,&stringValue);
-	if(stringValue != NULL) {
-	    value = atof(stringValue);
-
-	  /* Move/redraw valuator & value, force use of user-selected value */
-	    if((pr->connected) && pr->writeAccess) {
-		medmSendDouble(pv->record,value);
-		valuatorSetValue(pv,value,True);
-	    }
-	    XtFree(stringValue);
-	}
-	XtDestroyWidget(XtParent(w));
-	break;
-    }
-
-    case XmCR_CANCEL:
-	XtDestroyWidget(XtParent(w));
-	break;
-
-    case XmCR_HELP:
-	callBrowser(medmHelpPath,"#Slider");
-	break;
-
-    case XmCR_PROTOCOLS:
-	XtDestroyWidget(XtParent((Widget)clientData));
-	break;
-    }
-}
-
-void popupValuatorKeyboardEntry(Widget w, DisplayInfo *displayInfo,
-  XEvent *event)
-{
-#define MAX_TOGGLES 20
-    Widget keyboardDialog;
-    char valueLabel[MAX_TOKEN_LENGTH + 8];
-    XmString xmTitle, xmValueLabel, valueXmString;
-    char valueString[40];
-    char *channel;
-    Arg args[10];
-    int n;
-    MedmValuator *pv;
-    Record   *pr;
-
-    Widget frame, frameLabel, radioBox, toggles[MAX_TOGGLES];
-    Widget form, textField;
-    XmString frameXmString, toggleXmString;
-    double hoprLoprAbs;
-    short numColumns, numPlusColumns, numMinusColumns, shortValue;
-    char toggleString[4];
-    int i, count, tail;
-    long longValue;
-    DlValuator *dlValuator;
-
-    XButtonEvent *xEvent = (XButtonEvent *)event;
-
-    UNREFERENCED(displayInfo);
-
-    if(globalDisplayListTraversalMode == DL_EDIT) return;
-    if(xEvent->button != Button3) return;
-
-    XtVaGetValues(w,XmNuserData,&pv,NULL);
-    if(!pv) return;
-
-    pr = pv->record;
-    channel = pv->dlElement->structure.valuator->control.ctrl;
-    if(!pr->connected || !pr->writeAccess || !*channel) return;
-
-  /* Create selection box/prompt dialog */
-    strcpy(valueLabel,"VALUE: ");
-    strcat(valueLabel,channel);
-    xmValueLabel = XmStringCreateLocalized(valueLabel);
-    xmTitle = XmStringCreateLocalized(channel);
-    dlValuator = pv->dlElement->structure.valuator;
-    cvtDoubleToString(pr->value,valueString,
-      dlValuator->limits.prec);
-    valueXmString = XmStringCreateLocalized(valueString);
-    n = 0;
-    XtSetArg(args[n],XmNdialogStyle,
-      XmDIALOG_PRIMARY_APPLICATION_MODAL); n++;
-    XtSetArg(args[n],XmNselectionLabelString,xmValueLabel); n++;
-    XtSetArg(args[n],XmNdialogTitle,xmTitle); n++;
-    XtSetArg(args[n],XmNtextString,valueXmString); n++;
-    keyboardDialog = XmCreatePromptDialog(w,channel,args,n);
-
-#if OMIT_RESIZE_HANDLES
-  /* Remove resize handles from shell */
-    XtVaSetValues(XtParent(keyboardDialog),
-      XmNmwmDecorations,MWM_DECOR_ALL|MWM_DECOR_RESIZEH,
-    /* KE: The following is necessary for Exceed, which turns off the
-       resize function with the handles.  It should not be necessary */
-      XmNmwmFunctions, MWM_FUNC_ALL,
-      NULL);
-#endif
-
-    XtAddCallback(keyboardDialog,XmNokCallback,keyboardDialogCallback,pv);
-    XtAddCallback(keyboardDialog,XmNhelpCallback,keyboardDialogCallback,NULL);
-    XtAddCallback(keyboardDialog,XmNcancelCallback,keyboardDialogCallback,NULL);
-
+    /* Trough click: one precision step (Ctrl = 10x) toward click side. */
     {
-      /* Modify the window manager menu "close" callback */
-      Atom wm_delete_window;
-      wm_delete_window = XmInternAtom(XtDisplay(w),"WM_DELETE_WINDOW",False);
-      XmAddWMProtocolCallback(XtParent(keyboardDialog),wm_delete_window,keyboardDialogCallback,keyboardDialog);
+        Boolean increase;
+        double step = v->dPrecision;
+        double newValue;
+        if(horizontal) {
+            increase = (v->direction == LEFT) ? (x < center) : (x > center);
+        } else {
+            increase = (v->direction == DOWN) ? (y > center) : (y < center);
+        }
+        if(step <= 0.0) step = 1.0;
+        if(state & GDK_CONTROL_MASK) step *= 10.0;
+        newValue = current + (increase ? step : -step);
+        if(newValue != current) {
+            valuatorApplyValue(di, pc, newValue, lo, hi);
+        } else if(di) {
+            medmRequestRedraw(di);
+        }
     }
-
-
-  /* Create frame/radiobox/toggles for increment selection */
-    hoprLoprAbs = fabs(dlValuator->limits.hopr);
-    hoprLoprAbs = MAX(hoprLoprAbs,fabs(dlValuator->limits.lopr));
-  /* log10 + 1 */
-    numPlusColumns =  (short)log10(hoprLoprAbs) + 1;
-    numMinusColumns = (short)dlValuator->limits.prec;
-  /* leave room for decimal point */
-    numColumns = numPlusColumns + 1 + numMinusColumns;
-    if(numColumns > MAX_TOGGLES) {
-	numColumns = MAX_TOGGLES;
-	if(numMinusColumns < MAX_TOGGLES) {
-	    numPlusColumns = numColumns - 1 - numMinusColumns;
-	} else {
-	    numMinusColumns = numMinusColumns - numColumns - 1;
-	}
-    }
-    n = 0;
-    frame = XmCreateFrame(keyboardDialog,"frame",args,n);
-    frameXmString = XmStringCreateLocalized("Increment (Buttons set 10^N)");
-    XtSetArg(args[n],XmNlabelString,frameXmString); n++;
-    XtSetArg(args[n],XmNchildType,XmFRAME_TITLE_CHILD); n++;
-    frameLabel = XmCreateLabel(frame,"frameLabel",args,n);
-    XtManageChild(frameLabel);
-
-    n = 0;
-    XtSetArg(args[n],XmNchildType,XmFRAME_WORKAREA_CHILD); n++;
-    XtSetArg(args[n],XmNshadowThickness,0); n++;
-    form = XmCreateForm(frame,"form",args,n);
-
-  /* Radio box */
-    n = 0;
-    XtSetArg(args[n],XmNtopAttachment,XmATTACH_FORM); n++;
-    XtSetArg(args[n],XmNnumColumns,numColumns); n++;
-    XtSetArg(args[n],XmNorientation,XmVERTICAL); n++;
-    XtSetArg(args[n],XmNisAligned,True); n++;
-    XtSetArg(args[n],XmNentryAlignment,XmALIGNMENT_CENTER); n++;
-    XtSetArg(args[n],XmNadjustLast,False); n++;
-    XtSetArg(args[n],XmNspacing,0); n++;
-    radioBox = XmCreateRadioBox(form,"radioBox",args,n);
-
-    toggleXmString = (XmString)NULL;
-    XtSetArg(args[0],XmNindicatorOn,False);
-  /* Digits to the left of the decimal point */
-    count = 0;
-    for(i = numPlusColumns - 1; i >= 0; i--) {
-	if(toggleXmString != NULL) XmStringFree(toggleXmString);
-	shortValue = (short)i;
-	cvtShortToString(shortValue,toggleString);
-	toggleXmString = XmStringCreateLocalized(toggleString);
-	XtSetArg(args[1],XmNlabelString,toggleXmString);
-	XtSetArg(args[2],XmNuserData,(XtPointer) pv);
-	if(log10(dlValuator->dPrecision) == (double)i) {
-	    XtSetArg(args[3],XmNset,True);
-	}
-	toggles[count++] = XmCreateToggleButton(radioBox,"toggles",args,
-	  (log10(dlValuator->dPrecision) == (double)i ? 4 : 3));
-	longValue = (long)shortValue;
-	XtAddCallback(toggles[count-1],XmNvalueChangedCallback,
-	  precisionToggleChangedCallback,(XtPointer)longValue);
-    }
-  /* The decimal point */
-    if(toggleXmString != NULL) XmStringFree(toggleXmString);
-    toggleString[0] = '.'; toggleString[1] = '\0';
-    toggleXmString = XmStringCreateLocalized(toggleString);
-    XtSetArg(args[1],XmNlabelString,toggleXmString);
-    XtSetArg(args[2],XmNshadowThickness,0);
-    toggles[count++] = XmCreateToggleButton(radioBox,"toggles",args,3);
-    XtSetSensitive(toggles[count-1],False);
-
-  /* Digits to the right of the decimal point */
-    for(i = 1; i <= numMinusColumns; i++) {
-	if(toggleXmString != NULL) XmStringFree(toggleXmString);
-	shortValue = (short)-i;
-	cvtShortToString(shortValue,toggleString);
-	toggleXmString = XmStringCreateLocalized(toggleString);
-	XtSetArg(args[1],XmNlabelString,toggleXmString);
-	XtSetArg(args[2],XmNuserData,(XtPointer) pv);
-	if(log10(dlValuator->dPrecision) == (double)-i) {
-	    XtSetArg(args[3],XmNset,True);
-	}
-	toggles[count++] = XmCreateToggleButton(radioBox,"toggles",args,
-	  (log10(dlValuator->dPrecision) == (double)-i ? 4 : 3));
-	longValue = (long)shortValue;
-	XtAddCallback(toggles[count-1],XmNvalueChangedCallback,
-	  precisionToggleChangedCallback, (XtPointer)longValue);
-    }
-
-  /* Text field */
-    n = 0;
-    XtSetArg(args[n],XmNtopAttachment,XmATTACH_WIDGET); n++;
-    XtSetArg(args[n],XmNleftAttachment,XmATTACH_FORM); n++;
-    XtSetArg(args[n],XmNrightAttachment,XmATTACH_FORM); n++;
-    XtSetArg(args[n],XmNbottomAttachment,XmATTACH_FORM); n++;
-    XtSetArg(args[n],XmNtopWidget,radioBox); n++;
-    textField = XmCreateTextField(form,"textField",args,n);
-    XtAddCallback(textField,XmNactivateCallback,
-      precTextFieldActivateCallback,(XtPointer)dlValuator);
-    XtAddCallback(textField,XmNlosingFocusCallback,
-      precTextFieldLosingFocusCallback,(XtPointer)dlValuator);
-    XtAddCallback(textField,XmNmodifyVerifyCallback,
-      textFieldFloatVerifyCallback, NULL);
-    sprintf(valueString,"%f",dlValuator->dPrecision);
-  /* Strip trailing zeroes */
-    tail = strlen(valueString);
-    while(valueString[--tail] == '0') valueString[tail] = '\0';
-    XmTextFieldSetString(textField,valueString);
-
-  /* Manage everything */
-    XtManageChildren(toggles,numColumns);
-    XtManageChild(radioBox);
-    XtManageChild(textField);
-    XtManageChild(form);
-    XtManageChild(frame);
-    if(toggleXmString != NULL) XmStringFree(toggleXmString);
-    XmStringFree(frameXmString);
-
-    XtManageChild(keyboardDialog);
-    XmStringFree(xmValueLabel);
-    XmStringFree(xmTitle);
-    XmStringFree(valueXmString);
 }
 
-/*
- * Valuatorvaluechanged - drag and value changed callback for valuator
- */
-
-void valuatorValueChanged(Widget w, XtPointer clientData,
-  XtPointer callbackStruct)
+void valuatorMotion(DisplayInfo *di, DlElement *el, double x, double y)
 {
-    MedmValuator *pv = (MedmValuator *) clientData;
-    Record *pr = pv->record;
-    XmScaleCallbackStruct *call_data = (XmScaleCallbackStruct *)callbackStruct;
-    DlValuator *dlValuator = (DlValuator *)pv->dlElement->structure.valuator;
-    XButtonEvent *buttonEvent;
-    XKeyEvent *keyEvent;
+    DlValuator *v = el->structure.valuator;
+    MedmController *pc = controllerGet(el);
+    Boolean horizontal;
+    double tx, ty, tw, th, lo, hi, range, thumbLen, thumbPos;
+    double pointerFrac, targetFrac, val;
+
+    if(!pc || !pc->dragging || !pc->record || !pc->record->connected ||
+       !pc->record->writeAccess) return;
+    valuatorTrackRect(v, &tx, &ty, &tw, &th, &horizontal);
+    lo = v->limits.lopr;
+    hi = v->limits.hopr;
+    range = hi - lo;
+    if(range == 0.0) return;
+    valuatorThumbGeometry(v, valuatorCurrentValue(el, pc),
+                          tx, ty, tw, th, horizontal, lo, hi,
+                          &thumbLen, &thumbPos);
+    pointerFrac = valuatorPointerFrac(v, x, y, tx, ty, tw, th,
+                                      horizontal, thumbLen);
+    targetFrac = pointerFrac - pc->dragOffsetFrac;
+    if(targetFrac < 0.0) targetFrac = 0.0;
+    if(targetFrac > 1.0) targetFrac = 1.0;
+    val = lo + targetFrac * range;
+    if(pc->localValueValid && val == pc->localValue) return;
+    valuatorApplyValue(di, pc, val, lo, hi);
+}
+
+void valuatorRelease(DisplayInfo *di, DlElement *el)
+{
+    MedmController *pc = controllerGet(el);
+    UNREFERENCED(di);
+    if(pc) {
+        pc->dragging = False;
+        pc->updatesDisabled = False;
+        if(pc->displayInfo) medmRequestRedraw(pc->displayInfo);
+    }
+}
+
+typedef struct {
+    DisplayInfo *di;
+    MedmController *pc;
+    DlValuator *v;
+    GtkWidget *win;
+    GtkWidget *valueEntry;
+    GtkWidget *precisionEntry;
+} ValuatorDialogCtx;
+
+static void valuatorDialogDestroy(GtkWidget *win, gpointer user_data)
+{
+    UNREFERENCED(user_data);
+    gtk_window_destroy(GTK_WINDOW(win));
+}
+
+static void valuatorDialogValueOk(GtkWidget *widget, gpointer user_data)
+{
+    ValuatorDialogCtx *ctx = (ValuatorDialogCtx *)user_data;
     double value;
 
-    UNREFERENCED(w);
-
-    if(pr->connected) {
-
-      /* Set modified flag on monitor data so that next update traversal will
-       *   set controller visual state correctly (noting that for controllers
-       *   as monitors the ->modified flag alone is used to do updates */
-
-	value = pr->value;
-	if(call_data->reason == XmCR_DRAG) {
-	    dlValuator->dragging = True;            /* Mark beginning of drag  */
-	    dlValuator->enableUpdates = False;      /* Disable updates in drag */
-
-	  /* Drag - set value based on relative position (easy) */
-	    pv->oldIntegerValue = call_data->value;
-	    value = dlValuator->limits.lopr +
-	      ((double)(call_data->value - VALUATOR_MIN))
-	      / ((double)(VALUATOR_MAX - VALUATOR_MIN) ) *
-	      (dlValuator->limits.hopr - dlValuator->limits.lopr);
-	} else if(call_data->reason == XmCR_VALUE_CHANGED) {
-	    if(dlValuator->dragging) {
-	      /* Value changed can mark conclusion of drag, hence
-                 enable updates */
-		dlValuator->enableUpdates = True;
-		dlValuator->dragging = False;
-	    } else {
-	      /* Rely on Button/KeyRelease event handler to re-enable
-                 updates */
-		dlValuator->enableUpdates = False;
-		dlValuator->dragging = False;
-	    }
-
-	  /* Value changed - has to deal with precision, etc (hard) */
-	    if(call_data->event != NULL) {
-		if(call_data->event->type == KeyPress) {
-		    keyEvent = (XKeyEvent *)call_data->event;
-		    if(keyEvent->state & ControlMask) {
-		      /* Multiple increment (10*precision) */
-			if(pv->oldIntegerValue > call_data->value) {
-			  /* Decrease value one 10*precision value */
-			    value = MAX(dlValuator->limits.lopr, pr->value -
-			      10.*dlValuator->dPrecision);
-			} else if(pv->oldIntegerValue < call_data->value) {
-			  /* Increase value one 10*precision value */
-			    value = MIN(dlValuator->limits.hopr, pr->value +
-			      10.*dlValuator->dPrecision);
-			}
-		    } else {
-		      /* Single increment (precision) */
-			if(pv->oldIntegerValue > call_data->value) {
-			  /* Decrease value one precision value */
-			    value = MAX(dlValuator->limits.lopr, pr->value -
-			      dlValuator->dPrecision);
-			} else if(pv->oldIntegerValue < call_data->value) {
-			  /* Increase value one precision value */
-			    value = MIN(dlValuator->limits.hopr, pr->value +
-			      dlValuator->dPrecision);
-			}
-		    }
-		} else if(call_data->event->type == ButtonPress) {
-		    buttonEvent = (XButtonEvent *)call_data->event;
-		    if(buttonEvent->state & ControlMask) {
-		      /* Handle this as multiple increment/decrement */
-			if(call_data->value - pv->oldIntegerValue < 0) {
-			  /* Decrease value one 10*precision value */
-			    value = MAX(dlValuator->limits.lopr, pr->value -
-			      10.*dlValuator->dPrecision);
-			} else if(call_data->value - pv->oldIntegerValue > 0) {
-				/* Increase value one 10*precision value */
-			    value = MIN(dlValuator->limits.hopr, pr->value +
-			      10.*dlValuator->dPrecision);
-			}
-		    } else {
-		      /* Single increment (precision) */
-			if(pv->oldIntegerValue > call_data->value) {
-			  /* decrease value one precision value */
-			    value = MAX(dlValuator->limits.lopr, pr->value -
-			      dlValuator->dPrecision);
-			} else if(pv->oldIntegerValue < call_data->value) {
-				/* Increase value one precision value */
-			    value = MIN(dlValuator->limits.hopr, pr->value +
-			      dlValuator->dPrecision);
-			}
-		    }
-		}  /* end if/else (KeyPress/ButtonPress) */
-	    } else {
-	      /* Handle null events (direct MB1, etc does this) (MDA)
-	       *   modifying valuator to depart somewhat from XmScale,
-	       *   but more useful for real application (of valuator)
-	       *   NB: modifying - MB1 either side of slider means
-	       *   move one increment only; even though std. is
-	       *   Multiple (let Ctrl-MB1 mean multiple (not
-	       *   go-to-end)) */
-		if(call_data->value - pv->oldIntegerValue < 0) {
-		  /* Decrease value one precision value */
-		    value = MAX(dlValuator->limits.lopr, pr->value -
-		      dlValuator->dPrecision);
-		} else if(call_data->value - pv->oldIntegerValue > 0) {
-		  /* Increase value one precision value */
-		    value = MIN(dlValuator->limits.hopr, pr->value +
-		      dlValuator->dPrecision);
-		}
-	    }  /* end if(call_data->event != NULL) */
-	}
-
-	if(pr->writeAccess) {
-	    medmSendDouble(pv->record,value);
-	  /* Move/redraw valuator & value, but force use of
-             user-selected value */
-	    valuatorSetValue(pv,value,True);
-	} else {
-	    XBell(display,50); XBell(display,50); XBell(display,50);
-	    valuatorSetValue(pv,pr->value,True);
-	}
+    UNREFERENCED(widget);
+    if(!ctx) return;
+    if(ctx->pc && ctx->pc->record && ctx->pc->record->connected &&
+       ctx->pc->record->writeAccess) {
+        value = g_ascii_strtod(
+            gtk_editable_get_text(GTK_EDITABLE(ctx->valueEntry)), NULL);
+        ctx->pc->localValueValid = True;
+        ctx->pc->localValue = value;
+        medmSendDouble(ctx->pc->record, value);
+        if(ctx->di) medmRequestRedraw(ctx->di);
     }
+    gtk_window_destroy(GTK_WINDOW(ctx->win));
 }
 
-static void valuatorGetRecord(XtPointer cd, Record **record, int *count)
+static void valuatorDialogPrecisionOk(GtkWidget *widget, gpointer user_data)
 {
-    MedmValuator *pv = (MedmValuator *) cd;
-    *count = 1;
-    record[0] = pv->record;
+    ValuatorDialogCtx *ctx = (ValuatorDialogCtx *)user_data;
+    UNREFERENCED(widget);
+    if(!ctx) return;
+    if(ctx->v && ctx->precisionEntry) {
+        ctx->v->dPrecision = g_ascii_strtod(
+            gtk_editable_get_text(GTK_EDITABLE(ctx->precisionEntry)), NULL);
+    }
+    gtk_window_destroy(GTK_WINDOW(ctx->win));
+}
+
+static void valuatorDialogPrecisionFocusLeave(GtkEventControllerFocus *ctl,
+                                              gpointer user_data)
+{
+    ValuatorDialogCtx *ctx = (ValuatorDialogCtx *)user_data;
+    char buf[64];
+    UNREFERENCED(ctl);
+    if(!ctx || !ctx->v || !ctx->precisionEntry) return;
+    snprintf(buf, sizeof(buf), "%f", ctx->v->dPrecision);
+    {
+        int tail = (int)strlen(buf);
+        while(tail > 1 && buf[tail - 1] == '0') buf[--tail] = '\0';
+        if(buf[tail - 1] == '.') buf[tail - 1] = '\0';
+    }
+    gtk_editable_set_text(GTK_EDITABLE(ctx->precisionEntry), buf);
+}
+
+static void valuatorDialogPrecisionToggled(GtkCheckButton *button,
+                                           gpointer user_data)
+{
+    ValuatorDialogCtx *ctx = (ValuatorDialogCtx *)user_data;
+    int n;
+    if(!ctx || !gtk_check_button_get_active(button)) return;
+    n = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "medm-vn"));
+    if(ctx->v) ctx->v->dPrecision = pow(10.0, (double)n);
+    gtk_window_destroy(GTK_WINDOW(ctx->win));
+}
+
+void medmShowValuatorKeyboardDialog(DisplayInfo *di, DlElement *el)
+{
+    DlValuator *v;
+    MedmController *pc;
+    Record *pr;
+    ValuatorDialogCtx *ctx;
+    GtkWidget *win, *box, *label, *entry, *grid, *frameLabel;
+    GtkWidget *btnBox, *cancel, *ok;
+    char valueString[64], valueLabel[MAX_TOKEN_LENGTH + 16];
+    char precString[64];
+    int i, n = 0, numPlus, numMinus, numColumns;
+    double hoprLoprAbs;
+    GtkCheckButton *firstToggle = NULL;
+
+    if(!di || !el || el->type != DL_Valuator) return;
+    if(globalDisplayListTraversalMode == DL_EDIT) return;
+    v = el->structure.valuator;
+    pc = controllerGet(el);
+    if(!pc || !pc->record || !pc->record->connected ||
+       !pc->record->writeAccess || !v->control.ctrl[0]) return;
+    pr = pc->record;
+
+    ctx = (ValuatorDialogCtx *)calloc(1, sizeof(*ctx));
+    if(!ctx) return;
+    ctx->di = di;
+    ctx->pc = pc;
+    ctx->v = v;
+    win = medmGtkCreateUtilityWindow(v->control.ctrl);
+    ctx->win = win;
+    g_object_set_data_full(G_OBJECT(win), "medm-valuator-dialog", ctx, free);
+    if(di->shell && GTK_IS_WINDOW(di->shell)) {
+        gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(di->shell));
+    }
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(box, 10);
+    gtk_widget_set_margin_end(box, 10);
+    gtk_widget_set_margin_top(box, 10);
+    gtk_widget_set_margin_bottom(box, 10);
+
+    snprintf(valueLabel, sizeof(valueLabel), "VALUE: %s", v->control.ctrl);
+    label = gtk_label_new(valueLabel);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_box_append(GTK_BOX(box), label);
+    entry = gtk_entry_new();
+    ctx->valueEntry = entry;
+    cvtDoubleToString(pr->value, valueString,
+                      (unsigned short)MAX(0, MIN(17, (int)v->limits.prec)));
+    gtk_editable_set_text(GTK_EDITABLE(entry), valueString);
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_box_append(GTK_BOX(box), entry);
+
+    frameLabel = gtk_label_new("Increment (Buttons set 10^N)");
+    gtk_label_set_xalign(GTK_LABEL(frameLabel), 0.0);
+    gtk_box_append(GTK_BOX(box), frameLabel);
+
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 2);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    hoprLoprAbs = MAX(fabs(v->limits.hopr), fabs(v->limits.lopr));
+    numPlus = 1;
+    if(hoprLoprAbs > 0.0) numPlus = (int)log10(hoprLoprAbs) + 1;
+    if(numPlus < 1) numPlus = 1;
+    numMinus = v->limits.prec;
+    if(numMinus < 0) numMinus = 0;
+    numColumns = numPlus + 1 + numMinus;
+    if(numColumns > 20) {
+        numColumns = 20;
+        if(numMinus < 20) numPlus = numColumns - 1 - numMinus;
+        else numMinus = numColumns - 1;
+    }
+    /* Original radio buttons: digits left of decimal, '.', then digits
+       right of decimal; clicking one sets dPrecision = 10^N and closes. */
+    for(i = 0; i < numPlus; i++) {
+        int nval = numPlus - 1 - i;
+        char labelText[16];
+        GtkCheckButton *toggle;
+        snprintf(labelText, sizeof(labelText), "%d", nval);
+        toggle = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(labelText));
+        if(firstToggle) gtk_check_button_set_group(toggle, firstToggle);
+        else firstToggle = toggle;
+        g_object_set_data(G_OBJECT(toggle), "medm-vn",
+                          GINT_TO_POINTER(nval));
+        if(v->dPrecision > 0.0 &&
+           fabs(log10(v->dPrecision) - (double)nval) < 0.5) {
+            gtk_check_button_set_active(toggle, TRUE);
+        }
+        g_signal_connect(toggle, "toggled",
+                         G_CALLBACK(valuatorDialogPrecisionToggled), ctx);
+        gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(toggle),
+                        n % 10, n / 10, 1, 1);
+        n++;
+    }
+    {
+        GtkWidget *dot = gtk_label_new(".");
+        gtk_widget_set_sensitive(dot, FALSE);
+        gtk_grid_attach(GTK_GRID(grid), dot, n % 10, n / 10, 1, 1);
+        n++;
+    }
+    for(i = 1; i <= numMinus; i++) {
+        int nval = -i;
+        char labelText[16];
+        GtkCheckButton *toggle;
+        snprintf(labelText, sizeof(labelText), "%d", nval);
+        toggle = GTK_CHECK_BUTTON(gtk_check_button_new_with_label(labelText));
+        if(firstToggle) gtk_check_button_set_group(toggle, firstToggle);
+        else firstToggle = toggle;
+        g_object_set_data(G_OBJECT(toggle), "medm-vn",
+                          GINT_TO_POINTER(nval));
+        if(v->dPrecision > 0.0 &&
+           fabs(log10(v->dPrecision) - (double)nval) < 0.5) {
+            gtk_check_button_set_active(toggle, TRUE);
+        }
+        g_signal_connect(toggle, "toggled",
+                         G_CALLBACK(valuatorDialogPrecisionToggled), ctx);
+        gtk_grid_attach(GTK_GRID(grid), GTK_WIDGET(toggle),
+                        n % 10, n / 10, 1, 1);
+        n++;
+    }
+    gtk_box_append(GTK_BOX(box), grid);
+
+    entry = gtk_entry_new();
+    ctx->precisionEntry = entry;
+    snprintf(precString, sizeof(precString), "%f", v->dPrecision);
+    {
+        int tail = (int)strlen(precString);
+        while(tail > 1 && precString[tail - 1] == '0') precString[--tail] = '\0';
+        if(precString[tail - 1] == '.') precString[tail - 1] = '\0';
+    }
+    gtk_editable_set_text(GTK_EDITABLE(entry), precString);
+    gtk_widget_set_hexpand(entry, TRUE);
+    gtk_box_append(GTK_BOX(box), entry);
+    {
+        GtkEventController *focus = gtk_event_controller_focus_new();
+        g_signal_connect(focus, "leave",
+                         G_CALLBACK(valuatorDialogPrecisionFocusLeave), ctx);
+        gtk_widget_add_controller(entry, focus);
+    }
+
+    btnBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(btnBox, GTK_ALIGN_END);
+    cancel = gtk_button_new_with_label("Cancel");
+    ok = gtk_button_new_with_label("OK");
+    gtk_box_append(GTK_BOX(btnBox), cancel);
+    gtk_box_append(GTK_BOX(btnBox), ok);
+    gtk_box_append(GTK_BOX(box), btnBox);
+    g_signal_connect_swapped(cancel, "clicked",
+                             G_CALLBACK(valuatorDialogDestroy), win);
+    g_signal_connect(ok, "clicked",
+                     G_CALLBACK(valuatorDialogValueOk), ctx);
+    g_signal_connect(ctx->valueEntry, "activate",
+                     G_CALLBACK(valuatorDialogValueOk), ctx);
+    g_signal_connect(ctx->precisionEntry, "activate",
+                     G_CALLBACK(valuatorDialogPrecisionOk), ctx);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+Boolean medmValuatorKeyPress(DisplayInfo *di, DlElement *el, guint keyval,
+                             GdkModifierType modifiers)
+{
+    DlValuator *v;
+    MedmController *pc;
+    Boolean horizontal, increase = False, matched = False;
+    double step, current, newValue, lo, hi;
+
+    if(!di || !el || el->type != DL_Valuator) return False;
+    v = el->structure.valuator;
+    pc = controllerGet(el);
+    if(!pc || !pc->record || !pc->record->connected ||
+       !pc->record->writeAccess) return False;
+    horizontal = (v->direction == LEFT || v->direction == RIGHT);
+    if(horizontal) {
+        if(keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left) {
+            increase = (v->direction == LEFT);
+            matched = True;
+        } else if(keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right) {
+            increase = (v->direction == RIGHT);
+            matched = True;
+        }
+    } else {
+        if(keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) {
+            increase = (v->direction == UP);
+            matched = True;
+        } else if(keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) {
+            increase = (v->direction == DOWN);
+            matched = True;
+        }
+    }
+    if(!matched) return False;
+    step = v->dPrecision;
+    if(step <= 0.0) step = 1.0;
+    if(modifiers & GDK_CONTROL_MASK) step *= 10.0;
+    lo = v->limits.lopr;
+    hi = v->limits.hopr;
+    current = valuatorCurrentValue(el, pc);
+    newValue = current + (increase ? step : -step);
+    if(newValue == current) return True;
+    pc->updatesDisabled = True;
+    valuatorApplyValue(di, pc, newValue, lo, hi);
+    pc->updatesDisabled = False;
+    return True;
+}
+
+static void valuatorGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
+{
+    DlValuator *dlValuator = pE->structure.valuator;
+    *(ppL) = &(dlValuator->limits);
+    *(pN) = dlValuator->control.ctrl;
+}
+
+static void valuatorInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlValuator *dlValuator = p->structure.valuator;
+    medmGetValues(pRCB,
+      CTRL_RC,       &(dlValuator->control.ctrl),
+      CLR_RC,        &(dlValuator->control.clr),
+      BCLR_RC,       &(dlValuator->control.bclr),
+      LABEL_RC,      &(dlValuator->label),
+      DIRECTION_RC,  &(dlValuator->direction),
+      CLRMOD_RC,     &(dlValuator->clrmod),
+      PRECISION_RC,  &(dlValuator->dPrecision),
+      LIMITS_RC,     &(dlValuator->limits),
+      -1);
+}
+
+static void valuatorGetValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlValuator *dlValuator = p->structure.valuator;
+    medmGetValues(pRCB,
+      X_RC,          &(dlValuator->object.x),
+      Y_RC,          &(dlValuator->object.y),
+      WIDTH_RC,      &(dlValuator->object.width),
+      HEIGHT_RC,     &(dlValuator->object.height),
+      CTRL_RC,       &(dlValuator->control.ctrl),
+      CLR_RC,        &(dlValuator->control.clr),
+      BCLR_RC,       &(dlValuator->control.bclr),
+      LABEL_RC,      &(dlValuator->label),
+      DIRECTION_RC,  &(dlValuator->direction),
+      CLRMOD_RC,     &(dlValuator->clrmod),
+      PRECISION_RC,  &(dlValuator->dPrecision),
+      LIMITS_RC,     &(dlValuator->limits),
+      -1);
+}
+
+static void valuatorSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlValuator *dlValuator = p->structure.valuator;
+    medmGetValues(pRCB, BCLR_RC, &(dlValuator->control.bclr), -1);
+}
+
+static void valuatorSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlValuator *dlValuator = p->structure.valuator;
+    medmGetValues(pRCB, CLR_RC, &(dlValuator->control.clr), -1);
 }
 
 DlElement *createDlValuator(DlElement *p)
@@ -1446,17 +984,13 @@ DlElement *createDlValuator(DlElement *p)
 	dlValuator->direction = RIGHT;
 	dlValuator->dPrecision = 1.;
     }
-
-  /* Private run-time valuator field */
     dlValuator->enableUpdates = True;
     dlValuator->dragging = False;
-
     if(!(dlElement = createDlElement(DL_Valuator,
       (XtPointer)dlValuator,
       &valuatorDlDispatchTable))) {
 	free(dlValuator);
     }
-
     return(dlElement);
 }
 
@@ -1554,7 +1088,7 @@ void writeDlValuator(FILE *stream, DlElement *dlElement, int level)
 	if(dlValuator->direction != RIGHT)
 	  fprintf(stream,"\n%s\tdirection=\"%s\"",indent,
 	    stringValueTable[dlValuator->direction]);
-	if(dlValuator->direction != 1.)
+	if(dlValuator->dPrecision != 1.)
 	  fprintf(stream,"\n%s\tdPrecision=%f",indent,dlValuator->dPrecision);
 	writeDlLimits(stream,&(dlValuator->limits),level+1);
 	fprintf(stream,"\n%s}",indent);
@@ -1576,60 +1110,3 @@ void writeDlValuator(FILE *stream, DlElement *dlElement, int level)
 #endif
 }
 
-static void valuatorInheritValues(ResourceBundle *pRCB, DlElement *p)
-{
-    DlValuator *dlValuator = p->structure.valuator;
-    medmGetValues(pRCB,
-      CTRL_RC,       &(dlValuator->control.ctrl),
-      CLR_RC,        &(dlValuator->control.clr),
-      BCLR_RC,       &(dlValuator->control.bclr),
-      LABEL_RC,      &(dlValuator->label),
-      DIRECTION_RC,  &(dlValuator->direction),
-      CLRMOD_RC,     &(dlValuator->clrmod),
-      PRECISION_RC,  &(dlValuator->dPrecision),
-      LIMITS_RC,     &(dlValuator->limits),
-      -1);
-}
-
-static void valuatorGetLimits(DlElement *pE, DlLimits **ppL, char **pN)
-{
-    DlValuator *dlValuator = pE->structure.valuator;
-
-    *(ppL) = &(dlValuator->limits);
-    *(pN) = dlValuator->control.ctrl;
-}
-
-static void valuatorGetValues(ResourceBundle *pRCB, DlElement *p)
-{
-    DlValuator *dlValuator = p->structure.valuator;
-    medmGetValues(pRCB,
-      X_RC,          &(dlValuator->object.x),
-      Y_RC,          &(dlValuator->object.y),
-      WIDTH_RC,      &(dlValuator->object.width),
-      HEIGHT_RC,     &(dlValuator->object.height),
-      CTRL_RC,       &(dlValuator->control.ctrl),
-      CLR_RC,        &(dlValuator->control.clr),
-      BCLR_RC,       &(dlValuator->control.bclr),
-      LABEL_RC,      &(dlValuator->label),
-      DIRECTION_RC,  &(dlValuator->direction),
-      CLRMOD_RC,     &(dlValuator->clrmod),
-      PRECISION_RC,  &(dlValuator->dPrecision),
-      LIMITS_RC,     &(dlValuator->limits),
-      -1);
-}
-
-static void valuatorSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlValuator *dlValuator = p->structure.valuator;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlValuator->control.bclr),
-      -1);
-}
-
-static void valuatorSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlValuator *dlValuator = p->structure.valuator;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlValuator->control.clr),
-      -1);
-}

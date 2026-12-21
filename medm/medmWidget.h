@@ -327,6 +327,24 @@ typedef struct _DisplayInfo
   Boolean hiddenMarkersOn;  /* Hidden button markers are on */
   Boolean positionDisplay;  /* Needs to set x,y to object.x,y */
   Boolean hasBeenEditedButNotSaved;
+  Boolean undoCleanUnknown; /* history was discarded while display dirty */
+  Boolean lastWindowPosValid;
+  int lastWindowX;
+  int lastWindowY;
+  Boolean pendingWindowSize;
+  int pendingWindowW;
+  int pendingWindowH;
+  Boolean initialLayoutPending;
+  Boolean initialClampValid;
+  int initialClampW;
+  int initialClampH;
+  /* Execute-mode window resize baseline (geometry at start of a resize
+     sequence, so repeated resizes do not accumulate rounding drift). */
+  void *executeResizeBase;
+  int executeResizeBaseW;
+  int executeResizeBaseH;
+  int executeResizeLastW;
+  int executeResizeLastH;
   Boolean fromRelatedDisplayExecution;
   Boolean selectedElementsAreHighlighted;
   /* Linked list of displayInfo's    */
@@ -565,13 +583,8 @@ char *resourceEntryStringTable[MAX_RESOURCE_ENTRY] = {
   "Y Position",
   "Width",
   "Height",
-#  ifndef MEDM_CDEV
   "Readback Channel",
   "Control Channel",
-#  else
-  "Readback Dev/Attr",
-  "Control Dev/Attr",
-#  endif
   "PV Limits",
   "Title",
   "X Label",
@@ -629,15 +642,9 @@ char *resourceEntryStringTable[MAX_RESOURCE_ENTRY] = {
   "Channel/Color",        /* Strip Chart data               */
   "Label/Cmd/Args",       /* Shell Command data             */
   "Axis Data",            /* Cartesian Plot axis data       */
-#  ifndef MEDM_CDEV
   "Count Num or Channel", /* Cartesian Plot count           */
   "Trigger Channel",      /* Cartesian Plot trigger channel */
   "Erase Channel",        /* Cartesian Plot erase channel   */
-#  else
-  "Count Num or Dev/Attr", /* Cartesian Plot count           */
-  "Trigger Dev/Attr",      /* Cartesian Plot trigger device  */
-  "Erase Dev/Attr",        /* Cartesian Plot erase device    */
-#  endif
   "Erase Mode",           /* Cartesian Plot erase mode      */
   "Grid Spacing",
   "Grid On",

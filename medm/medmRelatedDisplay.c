@@ -6,64 +6,32 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_COMPOSITE 0
-#define DEBUG_FONTS 0
-
-/* KE: May need to set this to 0 for WIN32 to improve performance */
-#define USE_MARQUEE 1
-
-#if 0     /* Not using _NTSDK anymore */
-#ifdef WIN32
-  /* math.h for WIN32 with _NTSDK defined defines y1 as _y1, also y0
-   *  as _y0 for Bessel functions.  This screws up XSegment
-   *  Exceed 5 includes math.h differently than Exceed 6
-   *  Include math.h here and undefine y1 since we don't use it
-   *  Should work for both Exceed 5 and Exceed 6 */
-#include <math.h>
-#undef y1
-#endif
-#endif
+/*
+ * GTK4/Cairo Related Display controller (original medmRelatedDisplay.c filename).
+ */
 
 #include "medm.h"
-#include "Marquee.h"
-#include <Xm/MwmUtil.h>
+#include "cvtFast.h"
+#include <gio/gio.h>
+#include <ctype.h>
 
-#define RD_APPLY_BTN  0
-#define RD_CLOSE_BTN  1
-
-#define MARKER_ON_TIME 5000     /* msec */
-#define MARKER_OFF_TIME 1000     /* msec */
-#define MARKER_COUNT 1
-
-static Widget rdMatrix = NULL, rdForm = NULL;
-static Widget table[MAX_RELATED_DISPLAYS][4];
-static Pixmap stipple = (Pixmap)0;
-
+/* ================================================================== */
+/* Related Display                                                    */
+/* ================================================================== */
+static void relatedDisplayGetValues(ResourceBundle *pRCB, DlElement *p);
 static void relatedDisplayInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void relatedDisplaySetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
 static void relatedDisplaySetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void relatedDisplayGetValues(ResourceBundle *pRCB, DlElement *p);
-static void relatedDisplayButtonPressedCb(Widget, XtPointer, XtPointer);
-static void renderRelatedDisplayPixmap(Display *display, Pixmap pixmap,
-  Pixel fg, Pixel bg, Dimension width, Dimension height,
-  XFontStruct *font, int icon, char *label);
-static int countHiddenButtons(DlElement *dlElement);
-static void createMarkerWidgets(DisplayInfo *displayInfo, DlElement *dlElement);
-static void createMarkerWidget(DisplayInfo *displayInfo, DlElement *dlElement);
-static void markerWidgetsDestroy(DisplayInfo *displayInfo);
+static void relatedDisplayDrawElement(DisplayInfo *displayInfo,
+                                      DlElement *dlElement, cairo_t *cr);
+void relatedDisplayPress(DisplayInfo *di, DlElement *el,
+                                double x, double y, GdkModifierType state);
+void relatedDisplayRelease(DisplayInfo *di, DlElement *el,
+                                  double x, double y, GdkModifierType state);
 
 static DlDispatchTable relatedDisplayDlDispatchTable = {
     createDlRelatedDisplay,
-    NULL,
+    controllerDestroy,
     executeDlRelatedDisplay,
     hideDlRelatedDisplay,
     writeDlRelatedDisplay,
@@ -76,613 +44,611 @@ static DlDispatchTable relatedDisplayDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    controllerCleanup,
+    relatedDisplayDrawElement
+};
 
-/* Local function to render the related display icon into a pixmap */
-static void renderRelatedDisplayPixmap(Display *display, Pixmap pixmap,
-  Pixel fg, Pixel bg, Dimension width, Dimension height,
-  XFontStruct *font, int icon, char *label)
+static int relatedDisplayLabelCount(DlRelatedDisplay *rd)
 {
-  /* Icon is based on the 25 pixel (w & h) bitmap relatedDisplay25 */
-    typedef struct { float x; float y;} XY;
-    static float rectangleX = (float)(4./25.), rectangleY = (float)(4./25.),
-      rectangleWidth = (float)(13./25.), rectangleHeight = (float)(14./25.);
-    static XY segmentData[] = {
-        {(float)(16./25.),(float)(9./25.)},
-        {(float)(22./25.),(float)(9./25.)},
-        {(float)(22./25.),(float)(22./25.)},
-        {(float)(10./25.),(float)(22./25.)},
-        {(float)(10./25.),(float)(18./25.)},
-    };
-    XSegment segments[4];
-    GC gc = XCreateGC(display,pixmap,0,NULL);
-
-  /* Eliminate events that we do not handle anyway */
-    XSetGraphicsExposures(display,gc,False);
-
-#if 0
-    print("renderRelatedDisplayPixmap: width=%d height=%d label=|%s|\n",
-      width,height,label?label:"NULL");
-#endif
-
-  /* Draw the background */
-    XSetForeground(display,gc,bg);
-    XFillRectangle(display,pixmap,gc,0,0,width,height);
-    XSetForeground(display,gc,fg);
-
-  /* Draw the icon */
-    if(icon) {
-	segments[0].x1 = (short)(segmentData[0].x*height);
-	segments[0].y1 = (short)(segmentData[0].y*height);
-	segments[0].x2 = (short)(segmentData[1].x*height);
-	segments[0].y2 = (short)(segmentData[1].y*height);
-
-	segments[1].x1 = (short)(segmentData[1].x*height);
-	segments[1].y1 = (short)(segmentData[1].y*height);
-	segments[1].x2 = (short)(segmentData[2].x*height);
-	segments[1].y2 = (short)(segmentData[2].y*height);
-
-	segments[2].x1 = (short)(segmentData[2].x*height);
-	segments[2].y1 = (short)(segmentData[2].y*height);
-	segments[2].x2 = (short)(segmentData[3].x*height);
-	segments[2].y2 = (short)(segmentData[3].y*height);
-
-	segments[3].x1 = (short)(segmentData[3].x*height);
-	segments[3].y1 = (short)(segmentData[3].y*height);
-	segments[3].x2 = (short)(segmentData[4].x*height);
-	segments[3].y2 = (short)(segmentData[4].y*height);
-
-	XDrawSegments(display,pixmap,gc,segments,4);
-
-      /* Erase any out-of-bounds edges due to roundoff error by blanking out
-       *  area of top rectangle */
-	XSetForeground(display,gc,bg);
-	XFillRectangle(display,pixmap,gc,
-	  (int)(rectangleX*height),
-	  (int)(rectangleY*height),
-	  (unsigned int)(rectangleWidth*height),
-	  (unsigned int)(rectangleHeight*height));
-
-      /* Draw the top rectangle */
-	XSetForeground(display,gc,fg);
-	XDrawRectangle(display,pixmap,gc,
-	  (int)(rectangleX*height),
-	  (int)(rectangleY*height),
-	  (unsigned int)(rectangleWidth*height),
-	  (unsigned int)(rectangleHeight*height));
+    int i, n = 0;
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        if(rd->display[i].label[0]) n++;
     }
-
-  /* Draw the label */
-    if(label && *label) {
-	int base;
-
-	XSetFont(display,gc,font->fid);
-	base=(height+font->ascent-font->descent)/2;
-	XDrawString(display,pixmap,gc,
-	  icon?height:0,base,label,strlen(label));
-    }
-
-  /* Free the GC */
-    XFreeGC(display,gc);
+    return n;
 }
 
-int relatedDisplayFontListIndex(DlRelatedDisplay *dlRelatedDisplay,
-  int numButtons, int maxChars)
+static int relatedDisplayCollectEntries(DlRelatedDisplay *rd,
+                                        Boolean byLabel, int *indices)
 {
+    int i, n = 0;
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        if(byLabel) {
+            if(rd->display[i].label[0]) indices[n++] = i;
+        } else {
+            /* Original menu creation requires strlen(name) > 1. */
+            if(strlen(rd->display[i].name) > 1) indices[n++] = i;
+        }
+    }
+    return n;
+}
+
+static void drawRelatedDisplayIcon(cairo_t *cr, double x, double y,
+                                   double size, Pixel fg, Pixel bg)
+{
+    static const double segX[5] = {16.0/25.0, 22.0/25.0, 22.0/25.0,
+                                   10.0/25.0, 10.0/25.0};
+    static const double segY[5] = { 9.0/25.0,  9.0/25.0, 22.0/25.0,
+                                   22.0/25.0, 18.0/25.0};
+    double rx = x + (4.0/25.0) * size;
+    double ry = y + (4.0/25.0) * size;
+    double rw = (13.0/25.0) * size;
+    double rh = (14.0/25.0) * size;
     int i;
 
-    UNREFERENCED(maxChars);
-
-#define SHADOWS_SIZE 4    /* each Toggle Button has 2 shadows...*/
-
-/* more complicated calculation based on orientation, etc */
-    for(i = MAX_FONTS-1; i >= 0; i--) {
-	switch(dlRelatedDisplay->visual) {
-	case RD_COL_OF_BTN:
-	    if((int)(dlRelatedDisplay->object.height/MAX(1,numButtons)
-	      - SHADOWS_SIZE) >=
-	      (fontTable[i]->ascent + fontTable[i]->descent))
-	      return(i);
-	    break;
-	case RD_ROW_OF_BTN:
-	    if((int)(dlRelatedDisplay->object.height - SHADOWS_SIZE) >=
-	      (fontTable[i]->ascent + fontTable[i]->descent))
-	      return(i);
-	    break;
-	default:
-	    break;
-	}
+    if(size < 4.0) return;
+    medmSetSourcePixel(cr, fg);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+    cairo_move_to(cr, x + segX[0] * size, y + segY[0] * size);
+    for(i = 1; i < 5; i++) {
+        cairo_line_to(cr, x + segX[i] * size, y + segY[i] * size);
     }
-    return(0);
+    cairo_stroke(cr);
+    medmSetSourcePixel(cr, bg);
+    cairo_rectangle(cr, rx, ry, rw, rh);
+    cairo_fill(cr);
+    medmSetSourcePixel(cr, fg);
+    cairo_rectangle(cr, rx + 0.5, ry + 0.5, rw, rh);
+    cairo_stroke(cr);
+}
+
+static void drawRelatedDisplayButton(cairo_t *cr, DlObject *obj,
+                                     const char *label, Pixel fg, Pixel bg,
+                                     Boolean pressed, Boolean showArrow,
+                                     Boolean leftAlign)
+{
+    Boolean icon = True;
+    const char *text = NULL;
+    const char *lbl = label ? label : "";
+    char textBuf[MAX_TOKEN_LENGTH];
+    int fontIdx;
+    double fontH, arrowW, innerH, iconSize, tw, total, startX, centerY;
+
+    medmDrawBevel(cr, obj->x, obj->y, obj->width, obj->height,
+                  !pressed, bg);
+    if(lbl[0] == '\0') {
+        icon = True;
+        text = NULL;
+    } else if(lbl[0] == '-') {
+        icon = False;
+        text = lbl + 1;
+    } else {
+        icon = True;
+        text = lbl;
+    }
+    if(text && (int)strlen(text) >= MAX_TOKEN_LENGTH) {
+        strncpy(textBuf, text, MAX_TOKEN_LENGTH - 1);
+        textBuf[MAX_TOKEN_LENGTH - 1] = '\0';
+        text = textBuf;
+    }
+    fontIdx = controllerFontIndex(obj->height, 0.90);
+    fontH = medmFontAscent(fontIdx) + medmFontDescent(fontIdx);
+    arrowW = showArrow ? 10.0 : 0.0;
+    innerH = MIN(obj->width - 8.0, obj->height - 8.0);
+    if(innerH < 4.0) innerH = MAX(2.0, MIN(obj->width, obj->height) - 4.0);
+    iconSize = icon ? innerH : 0.0;
+    tw = (text && *text) ? medmTextWidth(fontIdx, text) : 0.0;
+    total = iconSize + (((text && *text) && icon) ? 3.0 : 0.0) + tw;
+    centerY = obj->y + obj->height / 2.0;
+    if(leftAlign) {
+        startX = obj->x + 3.0;
+    } else {
+        startX = obj->x + (obj->width - arrowW - total) / 2.0;
+    }
+    if(startX < obj->x + 2.0) startX = obj->x + 2.0;
+
+    if(icon && iconSize >= 4.0) {
+        drawRelatedDisplayIcon(cr, startX, centerY - iconSize / 2.0,
+                               iconSize, fg, bg);
+        startX += iconSize;
+        if(text && *text) startX += 3.0;
+    }
+    if(text && *text) {
+        double baseline = centerY + (medmFontAscent(fontIdx) -
+                                     medmFontDescent(fontIdx)) / 2.0;
+        medmDrawTextClipped(cr, fontIdx, startX, baseline, text, fg,
+                            obj->x + 2.0, obj->y + 2.0,
+                            obj->width - 4.0, obj->height - 4.0);
+    }
+    if(showArrow) {
+        double ax = obj->x + obj->width - 8.0;
+        double ay = centerY;
+        medmSetSourcePixel(cr, fg);
+        cairo_move_to(cr, ax, ay - 2.0);
+        cairo_line_to(cr, ax + 5.0, ay - 2.0);
+        cairo_line_to(cr, ax + 2.5, ay + 2.0);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    }
+    UNREFERENCED(fontH);
+}
+
+static void drawRelatedStipple(cairo_t *cr, DlObject *obj, Pixel fg)
+{
+    static const unsigned char stipple[4] = {0x03, 0x03, 0x0c, 0x0c};
+    int x, y;
+
+    medmSetSourcePixel(cr, fg);
+    for(y = 0; y < (int)obj->height; y++) {
+        int row = y & 3;
+        for(x = 0; x < (int)obj->width; x++) {
+            int bit = (stipple[row] >> (x & 7)) & 1;
+            if(bit) {
+                cairo_rectangle(cr, obj->x + x, obj->y + y, 1, 1);
+            }
+        }
+    }
+    cairo_fill(cr);
+}
+
+static void relatedDisplayDrawElement(DisplayInfo *displayInfo,
+                                      DlElement *dlElement, cairo_t *cr)
+{
+    DlRelatedDisplay *rd = dlElement->structure.relatedDisplay;
+    MedmController *pc = controllerGet(dlElement);
+    DlObject *obj = &rd->object;
+    Pixel fg = displayInfo->colormap ? displayInfo->colormap[rd->clr] :
+        MEDM_RGB(0,0,0);
+    Pixel bg = displayInfo->colormap ? displayInfo->colormap[rd->bclr] :
+        MEDM_RGB(187,187,187);
+    int labelCount, n, i, idx[MAX_RELATED_DISPLAYS];
+    Boolean pressed = pc ? pc->pressed : False;
+
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+
+    labelCount = relatedDisplayLabelCount(rd);
+
+    if(labelCount <= 1 && rd->visual != RD_HIDDEN_BTN) {
+        /* Single button: icon + display label, centered */
+        drawRelatedDisplayButton(cr, obj, rd->label, fg, bg, pressed,
+                                 False, False);
+        return;
+    }
+    if(rd->visual == RD_HIDDEN_BTN) {
+        drawRelatedStipple(cr, obj, fg);
+        return;
+    }
+    if(rd->visual == RD_MENU) {
+        /* Cascade button with dropdown menu: icon/label left aligned */
+        drawRelatedDisplayButton(cr, obj, rd->label, fg, bg, pressed,
+                                 True, True);
+        return;
+    }
+    if(rd->visual == RD_ROW_OF_BTN || rd->visual == RD_COL_OF_BTN) {
+        int fontIdx;
+        n = relatedDisplayCollectEntries(rd, True, idx);
+        if(n < 1) {
+            drawRelatedDisplayButton(cr, obj, rd->label, fg, bg, pressed,
+                                     False, True);
+            return;
+        }
+        fontIdx = controllerFontIndex(obj->height, 0.90);
+        if(rd->visual == RD_COL_OF_BTN)
+            fontIdx = controllerFontIndex(obj->height / (double)n, 0.90);
+        for(i = 0; i < n; i++) {
+            DlObject cell;
+            Boolean cellPressed = (pressed && pc &&
+                                   pc->pressIndex == i);
+            if(rd->visual == RD_COL_OF_BTN) {
+                cell.x = obj->x;
+                cell.y = obj->y + obj->height * i / n;
+                cell.width = obj->width;
+                cell.height = obj->height / n;
+            } else {
+                cell.x = obj->x + obj->width * i / n;
+                cell.y = obj->y;
+                cell.width = obj->width / n;
+                cell.height = obj->height;
+            }
+            medmDrawBevel(cr, cell.x, cell.y, cell.width, cell.height,
+                          !cellPressed, bg);
+            medmDrawBoxText(cr, cell.x, cell.y, cell.width, cell.height,
+                            rd->display[idx[i]].label, fontIdx, fg, True);
+        }
+        return;
+    }
+    /* Fallback */
+    drawRelatedDisplayButton(cr, obj, rd->label, fg, bg, pressed,
+                             False, (labelCount > 1));
+}
+
+typedef struct {
+    DisplayInfo *parent;
+    char *name;
+    char *args;
+} MedmDeferredRelatedOpen;
+
+static Boolean relatedDisplayParentOpen(DisplayInfo *di)
+{
+    DisplayInfo *p;
+
+    if(!di || !displayInfoListHead) return False;
+    for(p = displayInfoListHead->next; p; p = p->next) {
+        if(p == di) return True;
+    }
+    return False;
+}
+
+static gboolean relatedDisplayDeferredOpen(gpointer data)
+{
+    MedmDeferredRelatedOpen *req = (MedmDeferredRelatedOpen *)data;
+
+    if(req) {
+        if(relatedDisplayParentOpen(req->parent)) {
+            medmOpenRelatedDisplay(req->parent, req->name, req->args,
+                                   NULL, True);
+        }
+        free(req->name);
+        free(req->args);
+        free(req);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void relatedDisplayOpenEntry(DisplayInfo *di, DlElement *el,
+                                    int index, Boolean replace)
+{
+    DlRelatedDisplay *rd = el->structure.relatedDisplay;
+
+    if(index < 0 || index >= MAX_RELATED_DISPLAYS) return;
+    if(!rd->display[index].name[0]) return;
+    if(rd->display[index].mode == REPLACE_DISPLAY) replace = True;
+    if(replace) {
+        /* Replacing a display destroys/reuses the parent display and its
+           canvas.  Defer until the GTK button/menu callback has returned so
+           the callback's state and popover menu are no longer in use. */
+        MedmDeferredRelatedOpen *req = (MedmDeferredRelatedOpen *)
+            calloc(1, sizeof(*req));
+        if(!req) return;
+        req->parent = di;
+        req->name = strdup(rd->display[index].name);
+        req->args = strdup(rd->display[index].args ? rd->display[index].args : "");
+        if(!req->name || !req->args) {
+            free(req->name);
+            free(req->args);
+            free(req);
+            return;
+        }
+        g_idle_add(relatedDisplayDeferredOpen, req);
+    } else {
+        medmOpenRelatedDisplay(di, rd->display[index].name,
+                               rd->display[index].args, NULL, False);
+    }
+}
+
+static void relatedDisplayOpenFirst(DisplayInfo *di, DlElement *el,
+                                    Boolean replace)
+{
+    DlRelatedDisplay *rd = el->structure.relatedDisplay;
+    int i;
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        if(rd->display[i].name[0]) {
+            relatedDisplayOpenEntry(di, el, i, replace);
+            return;
+        }
+    }
+}
+
+static Boolean relatedMenuCtrlPressed(DisplayInfo *di)
+{
+    GdkDisplay *display = NULL;
+    GdkSeat *seat;
+    GdkDevice *keyboard;
+
+    if(di && di->drawingArea) {
+        display = gtk_widget_get_display(di->drawingArea);
+    }
+    if(!display) display = gdk_display_get_default();
+    if(!display) return False;
+    seat = gdk_display_get_default_seat(display);
+    if(!seat) return False;
+    keyboard = gdk_seat_get_keyboard(seat);
+    if(!keyboard) return False;
+    return (gdk_device_get_modifier_state(keyboard) & GDK_CONTROL_MASK) ?
+        True : False;
+}
+
+static void relatedMenuActionActivated(GSimpleAction *action,
+                                       GVariant *parameter,
+                                       gpointer user_data)
+{
+    DlElement *el = (DlElement *)user_data;
+    MedmController *pc = controllerGet(el);
+    int index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(action),
+                                                  "medm-index"));
+
+    UNREFERENCED(parameter);
+    if(pc && pc->displayInfo) {
+        Boolean replace = relatedMenuCtrlPressed(pc->displayInfo);
+        relatedDisplayOpenEntry(pc->displayInfo, el, index, replace);
+    }
+}
+
+static void relatedDisplayShowMenu(DisplayInfo *di, DlElement *el)
+{
+    DlRelatedDisplay *rd = el->structure.relatedDisplay;
+    const char *labels[MAX_RELATED_DISPLAYS];
+    int idx[MAX_RELATED_DISPLAYS], n, i;
+
+    if(!di || !el || !di->drawingArea) return;
+    n = relatedDisplayCollectEntries(rd, False, idx);
+    for(i = 0; i < n; i++) {
+        labels[i] = rd->display[idx[i]].label;
+    }
+    createNativeMenuPopover(di, el, labels, idx, n,
+                            rd->object.x, rd->object.y,
+                            rd->object.width, rd->object.height,
+                            G_CALLBACK(relatedMenuActionActivated));
 }
 
 void executeDlRelatedDisplay(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    Widget localMenuBar, tearOff;
-    Arg args[30];
-    int nargs;
-    int i, index, icon;
-    char *label;
-    XmString xmString;
-    Pixmap pixmap;
-    Dimension pixmapH, pixmapW;
-    int iNumberOfDisplays = 0;
-    DlRelatedDisplay *dlRelatedDisplay = dlElement->structure.relatedDisplay;
+    DlRelatedDisplay *rd;
 
-  /* These are widget ids, but they are recorded in the otherChild
-   *  widget list as well, for destruction when new displays are
-   *  selected at the top level */
-    Widget relatedDisplayPulldownMenu, relatedDisplayMenuButton;
-    //Widget widget;
-
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
     if(dlElement->hidden) return;
-
-    if(dlElement->widget) {
-	if(displayInfo->traversalMode == DL_EDIT) {
-	  /* In EDIT mode destroy it */
-	    XtDestroyWidget(dlElement->widget);
-	    dlElement->widget = NULL;
-	} else {
-	  /* In EXECUTE manage it if necessary */
-	    if(!XtIsManaged(dlElement->widget)) {
-		XtManageChild(dlElement->widget);
-	    }
-	    return;
-	}
+    rd = dlElement->structure.relatedDisplay;
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        if(rd && rd->visual == RD_HIDDEN_BTN) {
+            /* Original: hidden button has no widget/callbacks; stipple
+               is drawn as a static graphic in creation order. */
+            dlElement->updateType = STATIC_GRAPHIC;
+        } else {
+            controllerCreate(displayInfo, dlElement, "", False);
+            dlElement->updateType = WIDGET;
+        }
+    } else {
+        dlElement->updateType = STATIC_GRAPHIC;
     }
-
-  /* Count number of displays with non-NULL labels */
-    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	if(dlRelatedDisplay->display[i].label[0] != '\0') {
-	    iNumberOfDisplays++;
-	}
-    }
-
-  /* One display, not hidden */
-    if(iNumberOfDisplays <= 1 && dlRelatedDisplay->visual != RD_HIDDEN_BTN) {
-      /* Case 1 0f 4 */
-      /* One item, any type but hidden */
-      /* Get size for graphic part of pixmap */
-	pixmapH = MIN(dlRelatedDisplay->object.width,
-	  dlRelatedDisplay->object.height);
-      /* Allow for shadows, etc. */
-	pixmapH = (unsigned int)MAX(1,(int)pixmapH - 8);
-      /* Create the pixmap */
-	if(dlRelatedDisplay->label[0] == '\0') {
-	    label=NULL;
-	    index=0;
-	    icon=1;
-	    pixmapW=pixmapH;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else if(dlRelatedDisplay->label[0] == '-') {
-	    int usedWidth;
-
-	    label=dlRelatedDisplay->label+1;
-	    index=messageButtonFontListIndex(dlRelatedDisplay->object.height);
-	    icon=0;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=MAX(usedWidth,1);
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else {
-	    int usedWidth;
-
-	    label=dlRelatedDisplay->label;
-	    index=messageButtonFontListIndex(dlRelatedDisplay->object.height);
-	    icon=1;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=pixmapH+usedWidth;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	}
-      /* Draw the pixmap */
-	renderRelatedDisplayPixmap(display,pixmap,
-	  displayInfo->colormap[dlRelatedDisplay->clr],
-	  displayInfo->colormap[dlRelatedDisplay->bclr],
-	  pixmapW, pixmapH, fontTable[index], icon, label);
-      /* Create a push button */
-	nargs = 0;
-	dlElement->widget = createPushButton(
-	  displayInfo->drawingArea,
-	  &(dlRelatedDisplay->object),
-	  displayInfo->colormap[dlRelatedDisplay->clr],
-	  displayInfo->colormap[dlRelatedDisplay->bclr],
-	  pixmap,
-	  NULL,     /* There a pixmap, not a label on the button */
-	  (XtPointer)displayInfo);
-      /* Add the callbacks for bringing up the menu */
-	if(globalDisplayListTraversalMode == DL_EXECUTE) {
-	    int i;
-
-	  /* Check the display array to find the first non-empty one */
-	    for(i=0; i < MAX_RELATED_DISPLAYS; i++) {
-		if(*(dlRelatedDisplay->display[i].name)) {
-		    XtAddCallback(dlElement->widget,XmNactivateCallback,
-		      relatedDisplayButtonPressedCb,
-		      (XtPointer)&(dlRelatedDisplay->display[i]));
-		    break;
-		}
-	    }
-	}
-      /* Add handlers */
-	addCommonHandlers(dlElement->widget, displayInfo);
-	XtManageChild(dlElement->widget);
-    } else if(dlRelatedDisplay->visual == RD_MENU) {
-      /* Case 2 of 4 */
-      /* Single column menu, more than 1 item */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlRelatedDisplay->bclr]); nargs++;
-	XtSetArg(args[nargs],XmNforeground,
-	  (Pixel)displayInfo->colormap[dlRelatedDisplay->clr]); nargs++;
-	XtSetArg(args[nargs],XmNhighlightThickness,0); nargs++;
-	XtSetArg(args[nargs],XmNwidth,dlRelatedDisplay->object.width); nargs++;
-	XtSetArg(args[nargs],XmNheight,dlRelatedDisplay->object.height); nargs++;
-	XtSetArg(args[nargs],XmNmarginHeight,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(args[nargs],XmNresizeHeight,(Boolean)FALSE); nargs++;
-	XtSetArg(args[nargs],XmNresizeWidth,(Boolean)FALSE); nargs++;
-	XtSetArg(args[nargs],XmNspacing,0); nargs++;
-	XtSetArg(args[nargs],XmNx,(Position)dlRelatedDisplay->object.x); nargs++;
-	XtSetArg(args[nargs],XmNy,(Position)dlRelatedDisplay->object.y); nargs++;
-      /* KE: Beware below if changing the number of args here */
-	localMenuBar =
-	  XmCreateMenuBar(displayInfo->drawingArea, "relatedDisplayMenuBar",
-	    args, nargs);
-	dlElement->widget = localMenuBar;
-      /* Add handlers */
-	addCommonHandlers(dlElement->widget, displayInfo);
-	XtManageChild(dlElement->widget);
-
-#if EXPLICITLY_OVERWRITE_CDE_COLORS
-      /* Color menu bar explicitly to avoid CDE interference */
-	colorMenuBar(localMenuBar,
-	  (Pixel)displayInfo->colormap[dlRelatedDisplay->clr],
-	  (Pixel)displayInfo->colormap[dlRelatedDisplay->bclr]);
-#endif
-
-      /* Create the pulldown menu */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlRelatedDisplay->bclr]); nargs++;
-	XtSetArg(args[nargs],XmNforeground,
-	  (Pixel)displayInfo->colormap[dlRelatedDisplay->clr]); nargs++;
-#if 0
-	XtSetArg(args[nargs], XmNtearOffModel, XmTEAR_OFF_DISABLED); nargs++;
-#endif
-	relatedDisplayPulldownMenu = XmCreatePulldownMenu(
-	  localMenuBar, "relatedDisplayPulldownMenu", args, nargs);
-      /* Make the tear off colors right */
-	tearOff = XmGetTearOffControl(relatedDisplayPulldownMenu);
-	if(tearOff) {
-	    XtVaSetValues(tearOff,
-	      XmNforeground,(Pixel)displayInfo->colormap[dlRelatedDisplay->clr],
-	      XmNbackground,(Pixel)displayInfo->colormap[dlRelatedDisplay->bclr],
-	      NULL);
-	}
-
-      /* Get size for graphic part of pixmap */
-	pixmapH = MIN(dlRelatedDisplay->object.width,
-	  dlRelatedDisplay->object.height);
-      /* Allow for shadows, etc. */
-	pixmapH = (unsigned int)MAX(1,(int)pixmapH - 8);
-      /* Create the pixmap */
-	if(dlRelatedDisplay->label[0] == '\0') {
-	    label=NULL;
-	    index=0;
-	    icon=1;
-	    pixmapW=pixmapH;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else if(dlRelatedDisplay->label[0] == '-') {
-	    int usedWidth;
-
-	    label=dlRelatedDisplay->label+1;
-	    index=messageButtonFontListIndex(dlRelatedDisplay->object.height);
-	    icon=0;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=MAX(usedWidth,1);
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	} else {
-	    int usedWidth;
-
-	    label=dlRelatedDisplay->label;
-	    index=messageButtonFontListIndex(dlRelatedDisplay->object.height);
-	    icon=1;
-	    usedWidth=XTextWidth(fontTable[index],label,strlen(label));
-	    pixmapW=pixmapH+usedWidth;
-	    pixmap = XCreatePixmap(display,
-	      RootWindow(display,screenNum), pixmapW, pixmapH,
-	      XDefaultDepth(display,screenNum));
-	}
-      /* Draw the pixmap */
-	renderRelatedDisplayPixmap(display,pixmap,
-	  displayInfo->colormap[dlRelatedDisplay->clr],
-	  displayInfo->colormap[dlRelatedDisplay->bclr],
-	  pixmapW, pixmapH, fontTable[index], icon, label);
-      /* Create a cascade button */
-	nargs = 0;
-	XtSetArg(args[nargs],XmNbackground,(Pixel)
-	  displayInfo->colormap[dlRelatedDisplay->bclr]); nargs++;
-	XtSetArg(args[nargs],XmNforeground,
-	  (Pixel)displayInfo->colormap[dlRelatedDisplay->clr]); nargs++;
-	XtSetArg(args[nargs],XmNhighlightThickness,0); nargs++;
-	XtSetArg(args[nargs],XmNwidth,dlRelatedDisplay->object.width); nargs++;
-	XtSetArg(args[nargs],XmNheight,dlRelatedDisplay->object.height); nargs++;
-	XtSetArg(args[nargs],XmNmarginHeight,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(args[nargs],XmNrecomputeSize,(Boolean)False); nargs++;
-	XtSetArg(args[nargs],XmNlabelPixmap,pixmap); nargs++;
-	XtSetArg(args[nargs],XmNlabelType,XmPIXMAP); nargs++;
-	XtSetArg(args[nargs],XmNsubMenuId,relatedDisplayPulldownMenu); nargs++;
-	XtSetArg(args[nargs],XmNalignment,XmALIGNMENT_BEGINNING); nargs++;
-
-	XtSetArg(args[nargs],XmNmarginLeft,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginRight,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginTop,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginBottom,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(args[nargs],XmNmarginHeight,0); nargs++;
-
-	XtCreateManagedWidget("relatedDisplayMenuLabel",
-	  xmCascadeButtonGadgetClass,
-	  dlElement->widget, args, nargs);
-
-
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    if(strlen(dlRelatedDisplay->display[i].name) > (size_t)1) {
-		xmString = XmStringCreateLocalized(
-		  dlRelatedDisplay->display[i].label);
-		nargs = 0;
-		XtSetArg(args[nargs],XmNbackground,(Pixel)
-		  displayInfo->colormap[dlRelatedDisplay->bclr]); nargs++;
-		XtSetArg(args[nargs],XmNforeground,
-		  (Pixel)displayInfo->colormap[dlRelatedDisplay->clr]); nargs++;
-		XtSetArg(args[nargs],XmNhighlightThickness,0); nargs++;
-		XtSetArg(args[nargs], XmNlabelString,xmString); nargs++;
-		XtSetArg(args[nargs], XmNuserData, displayInfo); nargs++;
-		relatedDisplayMenuButton =
-		  XtCreateManagedWidget("relatedDisplayButton",
-		    xmPushButtonWidgetClass, relatedDisplayPulldownMenu,
-		    args, nargs);
-		XtAddCallback(relatedDisplayMenuButton,XmNactivateCallback,
-		  relatedDisplayButtonPressedCb,&(dlRelatedDisplay->display[i]));
-		XmStringFree(xmString);
-	    }
-	}
-    } else if(dlRelatedDisplay->visual == RD_ROW_OF_BTN ||
-      dlRelatedDisplay->visual == RD_COL_OF_BTN) {
-      /* Case 3 of 4 */
-      /* Rows or columns of buttons */
-	Arg wargs[MAX_RELATED_DISPLAYS+16];
-	int i = 0, maxChars = 0, usedWidth = 0, usedHeight = 0;
-	XmFontList fontList;
-	Pixel fg, bg;
-	Widget widget;
-
-	maxChars = 0;
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    maxChars = MAX((size_t) maxChars,
-	      strlen(dlRelatedDisplay->display[i].label));
-	}
-	fg = displayInfo->colormap[dlRelatedDisplay->clr];
-	bg = displayInfo->colormap[dlRelatedDisplay->bclr];
-	nargs = 0;
-	XtSetArg(wargs[nargs],XmNx,(Position)dlRelatedDisplay->object.x);
-	nargs++;
-	XtSetArg(wargs[nargs],XmNy,(Position)dlRelatedDisplay->object.y);
-	nargs++;
-	XtSetArg(wargs[nargs],XmNwidth,
-	  (Dimension)dlRelatedDisplay->object.width); nargs++;
-	XtSetArg(wargs[nargs],XmNheight,
-	  (Dimension)dlRelatedDisplay->object.height); nargs++;
-	XtSetArg(wargs[nargs],XmNforeground,fg); nargs++;
-	XtSetArg(wargs[nargs],XmNbackground,bg); nargs++;
-	XtSetArg(wargs[nargs],XmNindicatorOn,(Boolean)FALSE); nargs++;
-	XtSetArg(wargs[nargs],XmNmarginWidth,0); nargs++;
-	XtSetArg(wargs[nargs],XmNmarginHeight,0); nargs++;
-	XtSetArg(wargs[nargs],XmNresizeWidth,(Boolean)FALSE); nargs++;
-	XtSetArg(wargs[nargs],XmNresizeHeight,(Boolean)FALSE); nargs++;
-	XtSetArg(wargs[nargs],XmNspacing,0); nargs++;
-	XtSetArg(wargs[nargs],XmNrecomputeSize,(Boolean)FALSE); nargs++;
-	XtSetArg(wargs[nargs],XmNuserData,displayInfo); nargs++;
-	switch(dlRelatedDisplay->visual) {
-	case RD_COL_OF_BTN:
-	    XtSetArg(wargs[nargs],XmNorientation,XmVERTICAL); nargs++;
-	    usedWidth = dlRelatedDisplay->object.width;
-	    usedHeight = (int)(dlRelatedDisplay->object.height/
-	      MAX(1,iNumberOfDisplays));
-	    break;
-	case RD_ROW_OF_BTN:
-	    XtSetArg(wargs[nargs],XmNorientation,XmHORIZONTAL); nargs++;
-	    usedWidth = (int)(dlRelatedDisplay->object.width/
-	      MAX(1,iNumberOfDisplays));
-	    usedHeight = dlRelatedDisplay->object.height;
-	    break;
-	default:
-	    break;
-	}
-	widget = XmCreateRowColumn(displayInfo->drawingArea,"radioBox",
-	  wargs,nargs);
-	dlElement->widget = widget;
-
-      /* Make push-in type radio buttons of the correct size */
-	fontList = fontListTable[relatedDisplayFontListIndex(
-	  dlRelatedDisplay,iNumberOfDisplays,maxChars)];
-	nargs = 0;
-	XtSetArg(wargs[nargs],XmNindicatorOn,False); nargs++;
-	XtSetArg(wargs[nargs],XmNshadowThickness,2); nargs++;
-	XtSetArg(wargs[nargs],XmNhighlightThickness,0); nargs++;
-	XtSetArg(wargs[nargs],XmNrecomputeSize,(Boolean)FALSE); nargs++;
-	XtSetArg(wargs[nargs],XmNwidth,(Dimension)usedWidth); nargs++;
-	XtSetArg(wargs[nargs],XmNheight,(Dimension)usedHeight); nargs++;
-	XtSetArg(wargs[nargs],XmNfontList,fontList); nargs++;
-	XtSetArg(wargs[nargs],XmNalignment,XmALIGNMENT_CENTER); nargs++;
-	XtSetArg(wargs[nargs],XmNindicatorOn,False); nargs++;
-	XtSetArg(wargs[nargs],XmNindicatorSize,0); nargs++;
-	XtSetArg(wargs[nargs],XmNspacing,0); nargs++;
-	XtSetArg(wargs[nargs],XmNvisibleWhenOff,False); nargs++;
-	XtSetArg(wargs[nargs],XmNforeground,fg); nargs++;
-	XtSetArg(wargs[nargs],XmNbackground,bg); nargs++;
-	XtSetArg(wargs[nargs],XmNalignment,XmALIGNMENT_CENTER); nargs++;
-	XtSetArg(wargs[nargs],XmNuserData,displayInfo); nargs++;
-	for(i = 0; i < iNumberOfDisplays; i++) {
-	    Widget toggleButton;
-
-	    xmString = XmStringCreateLocalized(
-	      dlRelatedDisplay->display[i].label);
-	    XtSetArg(wargs[nargs],XmNlabelString,xmString); nargs++;
-	  /* Use gadgets here so that changing foreground of
-	   *   radioBox changes buttons */
-	    toggleButton = XmCreatePushButtonGadget(widget,"toggleButton",
-	      wargs,nargs);
-	    if(globalDisplayListTraversalMode == DL_EXECUTE) {
-		XtAddCallback(toggleButton,XmNactivateCallback,
-		  relatedDisplayButtonPressedCb,
-		  (XtPointer)&(dlRelatedDisplay->display[i]));
-	    }  else {
-		XtSetSensitive(toggleButton,False);
-	    }
-	  /* MDA: For some reason, need to do this after the fact for gadgets */
-	    XtVaSetValues(toggleButton,XmNalignment,XmALIGNMENT_CENTER,NULL);
-	    XtManageChild(toggleButton);
-	    XmStringFree(xmString);
-	}
-      /* Add handlers */
-	addCommonHandlers(dlElement->widget, displayInfo);
-	XtManageChild(dlElement->widget);
-    } else if(dlRelatedDisplay->visual == RD_HIDDEN_BTN) {
-      /* Case 4 of 4 */
-      /* Hidden button: No widget. No callbacks. Just draw a stippled
-       *  rectangle.  Handle in executeModeButtonPress, not
-       *  relatedDisplayButtonPressedCb */
-	unsigned long gcValueMask;
-	XGCValues gcValues;
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
-	dlElement->updateType = STATIC_GRAPHIC;
-
-	gcValueMask = GCForeground | GCBackground | GCFillStyle | GCStipple;
-	gcValues.foreground = displayInfo->colormap[dlRelatedDisplay->clr];
-	gcValues.background = displayInfo->colormap[dlRelatedDisplay->bclr];
-	gcValues.fill_style = FillStippled;
-	if(!stipple) {
-	    static char stipple_bitmap[] = {0x03, 0x03, 0x0c, 0x0c};
-
-	    stipple = XCreateBitmapFromData(display,
-	      RootWindow(display, DefaultScreen(display)),
-	      stipple_bitmap, 4, 4);
-	}
-	gcValues.stipple = stipple;
-	XChangeGC(display, displayInfo->gc, gcValueMask, &gcValues);
-	XFillRectangle(display, drawable, displayInfo->gc,
-	  dlRelatedDisplay->object.x, dlRelatedDisplay->object.y,
-	  dlRelatedDisplay->object.width, dlRelatedDisplay->object.height);
-
-      /* Restore GC */
-	XSetFillStyle(display, displayInfo->gc, FillSolid);
-    }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlRelatedDisplay(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
-    dlElement->updateType = STATIC_GRAPHIC;
-
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void createDlRelatedDisplayEntry(DlRelatedDisplayEntry *relatedDisplay,
-  int displayNumber)
+void relatedDisplayPress(DisplayInfo *di, DlElement *el,
+                                double x, double y, GdkModifierType state)
 {
-  /* Structure copy */
-    *relatedDisplay = globalResourceBundle.rdData[displayNumber];
+    DlRelatedDisplay *rd = el->structure.relatedDisplay;
+    MedmController *pc = controllerGet(el);
+    DlObject *obj = &rd->object;
+    int labelCount;
+    Boolean replace;
+
+    if(!di || !el) return;
+    if(!pc) pc = controllerCreate(di, el, "", False);
+    replace = (state & GDK_CONTROL_MASK) ? True : False;
+
+    labelCount = relatedDisplayLabelCount(rd);
+    if(labelCount <= 1 && rd->visual != RD_HIDDEN_BTN) {
+        if(pc) {
+            pc->pressed = True;
+            pc->pressIndex = -1;
+        }
+        medmRequestRedraw(di);
+        return;
+    }
+    if(rd->visual == RD_HIDDEN_BTN) {
+        relatedDisplayOpenFirst(di, el, replace);
+        return;
+    }
+    if(rd->visual == RD_MENU) {
+        relatedDisplayShowMenu(di, el);
+        return;
+    }
+    if(rd->visual == RD_ROW_OF_BTN || rd->visual == RD_COL_OF_BTN) {
+        int idx[MAX_RELATED_DISPLAYS], n, slot = -1;
+        n = relatedDisplayCollectEntries(rd, True, idx);
+        if(n < 1) {
+            if(pc) { pc->pressed = True; pc->pressIndex = -1; }
+            medmRequestRedraw(di);
+            return;
+        }
+        if(x >= obj->x && x < obj->x + (double)obj->width &&
+           y >= obj->y && y < obj->y + (double)obj->height) {
+            if(rd->visual == RD_COL_OF_BTN) {
+                slot = (int)((y - obj->y) / ((double)obj->height / n));
+            } else {
+                slot = (int)((x - obj->x) / ((double)obj->width / n));
+            }
+            if(slot < 0) slot = 0;
+            if(slot >= n) slot = n - 1;
+        }
+        if(pc) {
+            pc->pressed = (slot >= 0);
+            pc->pressIndex = slot;
+        }
+        medmRequestRedraw(di);
+        return;
+    }
+    if(pc) {
+        pc->pressed = True;
+        pc->pressIndex = -1;
+    }
+    medmRequestRedraw(di);
+}
+
+void relatedDisplayRelease(DisplayInfo *di, DlElement *el,
+                                  double x, double y, GdkModifierType state)
+{
+    DlRelatedDisplay *rd = el->structure.relatedDisplay;
+    MedmController *pc = controllerGet(el);
+    DlObject *obj = &rd->object;
+    int labelCount;
+    Boolean replace;
+
+    if(!di || !el) return;
+    replace = (state & GDK_CONTROL_MASK) ? True : False;
+    labelCount = relatedDisplayLabelCount(rd);
+    if(!pc) return;
+
+    if(labelCount <= 1 && rd->visual != RD_HIDDEN_BTN) {
+        Boolean wasPressed = pc->pressed;
+        Boolean inside = (x >= obj->x &&
+                          x < obj->x + (double)obj->width &&
+                          y >= obj->y &&
+                          y < obj->y + (double)obj->height) ? True : False;
+        pc->pressed = False;
+        pc->pressIndex = -1;
+        medmRequestRedraw(di);
+        if(wasPressed && inside) relatedDisplayOpenFirst(di, el, replace);
+        return;
+    }
+    if(rd->visual == RD_ROW_OF_BTN || rd->visual == RD_COL_OF_BTN) {
+        int idx[MAX_RELATED_DISPLAYS], n, slot = -1;
+        Boolean wasPressed = pc->pressed;
+        n = relatedDisplayCollectEntries(rd, True, idx);
+        if(n > 0 && x >= obj->x && x < obj->x + (double)obj->width &&
+           y >= obj->y && y < obj->y + (double)obj->height) {
+            if(rd->visual == RD_COL_OF_BTN) {
+                slot = (int)((y - obj->y) / ((double)obj->height / n));
+            } else {
+                slot = (int)((x - obj->x) / ((double)obj->width / n));
+            }
+            if(slot < 0) slot = 0;
+            if(slot >= n) slot = n - 1;
+        }
+        if(wasPressed && slot == pc->pressIndex && slot >= 0 && slot < n) {
+            pc->pressed = False;
+            pc->pressIndex = -1;
+            medmRequestRedraw(di);
+            relatedDisplayOpenEntry(di, el, idx[slot], replace);
+            return;
+        }
+        pc->pressed = False;
+        pc->pressIndex = -1;
+        medmRequestRedraw(di);
+        return;
+    }
+    pc->pressed = False;
+    pc->pressIndex = -1;
+}
+
+static void relatedDisplayGetValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlRelatedDisplay *dlRD = p->structure.relatedDisplay;
+    medmGetValues(pRCB,
+      X_RC,          &(dlRD->object.x),
+      Y_RC,          &(dlRD->object.y),
+      WIDTH_RC,      &(dlRD->object.width),
+      HEIGHT_RC,     &(dlRD->object.height),
+      CLR_RC,        &(dlRD->clr),
+      BCLR_RC,       &(dlRD->bclr),
+      RD_LABEL_RC,   &(dlRD->label),
+      RD_VISUAL_RC,  &(dlRD->visual),
+      RDDATA_RC,     dlRD->display,
+      -1);
+}
+
+static void relatedDisplayInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
+    DlRelatedDisplay *dlRD = p->structure.relatedDisplay;
+    medmGetValues(pRCB,
+      CLR_RC,        &(dlRD->clr),
+      BCLR_RC,       &(dlRD->bclr),
+      RD_LABEL_RC,   &(dlRD->label),
+      RD_VISUAL_RC,  &(dlRD->visual),
+      RDDATA_RC,     dlRD->display,
+      -1);
+}
+
+static void relatedDisplaySetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlRelatedDisplay *dlRD = p->structure.relatedDisplay;
+    medmGetValues(pRCB, BCLR_RC, &(dlRD->bclr), -1);
+}
+
+static void relatedDisplaySetForegroundColor(ResourceBundle *pRCB, DlElement *p)
+{
+    DlRelatedDisplay *dlRD = p->structure.relatedDisplay;
+    medmGetValues(pRCB, CLR_RC, &(dlRD->clr), -1);
 }
 
 DlElement *createDlRelatedDisplay(DlElement *p)
 {
-    DlRelatedDisplay *dlRelatedDisplay;
+    DlRelatedDisplay *dlRD;
     DlElement *dlElement;
-    int displayNumber;
 
-    dlRelatedDisplay = (DlRelatedDisplay *)malloc(sizeof(DlRelatedDisplay));
-    if(!dlRelatedDisplay) return 0;
+    dlRD = (DlRelatedDisplay *)malloc(sizeof(DlRelatedDisplay));
+    if(!dlRD) return 0;
     if(p) {
-	*dlRelatedDisplay = *p->structure.relatedDisplay;
+	*dlRD = *(p->structure.relatedDisplay);
     } else {
-	objectAttributeInit(&(dlRelatedDisplay->object));
-	for(displayNumber = 0; displayNumber < MAX_RELATED_DISPLAYS;
-	     displayNumber++)
-	  createDlRelatedDisplayEntry(
-	    &(dlRelatedDisplay->display[displayNumber]),
-	    displayNumber );
-
-	dlRelatedDisplay->clr = globalResourceBundle.clr;
-	dlRelatedDisplay->bclr = globalResourceBundle.bclr;
-	dlRelatedDisplay->label[0] = '\0';
-	dlRelatedDisplay->visual = RD_MENU;
+	int i;
+	objectAttributeInit(&(dlRD->object));
+	dlRD->clr = 14;
+	dlRD->bclr = 3;
+	dlRD->label[0] = '\0';
+	dlRD->visual = RD_MENU;
+	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+	    dlRD->display[i].label[0] = '\0';
+	    dlRD->display[i].name[0] = '\0';
+	    dlRD->display[i].args[0] = '\0';
+	    dlRD->display[i].mode = ADD_NEW_DISPLAY;
+	}
     }
-
     if(!(dlElement = createDlElement(DL_RelatedDisplay,
-      (XtPointer)dlRelatedDisplay,
-      &relatedDisplayDlDispatchTable))) {
-	free(dlRelatedDisplay);
+      (XtPointer)dlRD, &relatedDisplayDlDispatchTable))) {
+	free(dlRD);
     }
-
     return(dlElement);
 }
 
-void parseRelatedDisplayEntry(DisplayInfo *displayInfo,
-  DlRelatedDisplayEntry *relatedDisplay)
+void writeDlRelatedDisplayEntry(FILE *stream, DlRelatedDisplayEntry *entry,
+                                int index, int level)
 {
-    char token[MAX_TOKEN_LENGTH];
-    TOKEN tokenType;
-    int nestingLevel = 0;
+    int i;
+    char indent[16];
+    for(i = 0; i < level; i++) indent[i] = '\t';
+    indent[i] = '\0';
+    fprintf(stream,"\n%sdisplay[%d] {",indent,index);
+    if(entry->label[0])
+      fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
+    if(entry->name[0])
+      fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->name);
+    if(entry->args[0])
+      fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
+    if(entry->mode != ADD_NEW_DISPLAY)
+      fprintf(stream,"\n%s\tpolicy=\"%s\"",indent,stringValueTable[entry->mode]);
+    fprintf(stream,"\n%s}",indent);
+}
 
-    do {
-	switch(tokenType=getToken(displayInfo,token)) {
-	case T_WORD:
-	    if(!strcmp(token,"label")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(relatedDisplay->label,token);
-	    } else if(!strcmp(token,"name")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(relatedDisplay->name,token);
-	    } else if(!strcmp(token,"args")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(relatedDisplay->args,token);
-	    } else if(!strcmp(token,"policy")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-#if !defined(NO_REPLACE_DISPLAY)
-                if(!strcmp(token,stringValueTable[REPLACE_DISPLAY]))
-                  relatedDisplay->mode = REPLACE_DISPLAY;
-#endif
-	    }
-	    break;
-	case T_LEFT_BRACE:
-	    nestingLevel++;
-	    break;
-	case T_RIGHT_BRACE:
-	    nestingLevel--;
-	    break;
-	default:
-	    break;
-	}
-    } while((tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
-      && (tokenType != T_EOF));
+void writeDlRelatedDisplay(FILE *stream, DlElement *dlElement, int level)
+{
+    int i;
+    char indent[16];
+    DlRelatedDisplay *dlRD = dlElement->structure.relatedDisplay;
+    for(i = 0; i < level; i++) indent[i] = '\t';
+    indent[i] = '\0';
+    fprintf(stream,"\n%s\"related display\" {",indent);
+    writeDlObject(stream,&(dlRD->object),level+1);
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        if(dlRD->display[i].label[0] || dlRD->display[i].name[0] ||
+           dlRD->display[i].args[0]) {
+            writeDlRelatedDisplayEntry(stream,&(dlRD->display[i]),i,level+1);
+        }
+    }
+    fprintf(stream,"\n%s\tclr=%d",indent,dlRD->clr);
+    fprintf(stream,"\n%s\tbclr=%d",indent,dlRD->bclr);
+    if(dlRD->label[0])
+      fprintf(stream,"\n%s\tlabel=\"%s\"",indent,dlRD->label);
+    if(dlRD->visual != RD_MENU)
+      fprintf(stream,"\n%s\tvisual=\"%s\"",indent,
+              stringValueTable[dlRD->visual]);
+    fprintf(stream,"\n%s}",indent);
 }
 
 DlElement *parseRelatedDisplay(DisplayInfo *displayInfo)
@@ -690,53 +656,69 @@ DlElement *parseRelatedDisplay(DisplayInfo *displayInfo)
     char token[MAX_TOKEN_LENGTH];
     TOKEN tokenType;
     int nestingLevel = 0;
-    DlRelatedDisplay *dlRelatedDisplay = 0;
+    DlRelatedDisplay *dlRD;
     DlElement *dlElement = createDlRelatedDisplay(NULL);
-    int displayNumber;
-    int rc;
 
     if(!dlElement) return 0;
-    dlRelatedDisplay = dlElement->structure.relatedDisplay;
-
+    dlRD = dlElement->structure.relatedDisplay;
     do {
-	switch(tokenType=getToken(displayInfo,token)) {
+	switch( (tokenType=getToken(displayInfo,token)) ) {
 	case T_WORD:
-	    if(!strcmp(token,"object")) {
-		parseObject(displayInfo,&(dlRelatedDisplay->object));
-	    } else if(!strncmp(token,"display",7)) {
-	      /* Get the display number */
-		displayNumber=MAX_RELATED_DISPLAYS-1;
-		rc=sscanf(token,"display[%d]",&displayNumber);
-		if(rc == 0 || rc == EOF || displayNumber < 0 ||
-		  displayNumber > MAX_RELATED_DISPLAYS-1) {
-		    displayNumber=MAX_RELATED_DISPLAYS-1;
-		}
-		parseRelatedDisplayEntry(displayInfo,
-		  &(dlRelatedDisplay->display[displayNumber]) );
-	    } else if(!strcmp(token,"clr")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		dlRelatedDisplay->clr = atoi(token) % DL_MAX_COLORS;
+	    if(!strcmp(token,"object"))
+	      parseObject(displayInfo,&(dlRD->object));
+	    else if(!strcmp(token,"clr")) {
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		dlRD->clr = atoi(token) % DL_MAX_COLORS;
 	    } else if(!strcmp(token,"bclr")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		dlRelatedDisplay->bclr = atoi(token) % DL_MAX_COLORS;
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		dlRD->bclr = atoi(token) % DL_MAX_COLORS;
 	    } else if(!strcmp(token,"label")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		strcpy(dlRelatedDisplay->label,token);
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		strcpy(dlRD->label, token);
 	    } else if(!strcmp(token,"visual")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
-		if(!strcmp(token,stringValueTable[FIRST_RD_VISUAL+1])) {
-		    dlRelatedDisplay->visual = RD_ROW_OF_BTN;
-		} else
-		  if(!strcmp(token,stringValueTable[FIRST_RD_VISUAL+2])) {
-		      dlRelatedDisplay->visual = RD_COL_OF_BTN;
-		  } else
-		    if(!strcmp(token,stringValueTable[FIRST_RD_VISUAL+3])) {
-			dlRelatedDisplay->visual = RD_HIDDEN_BTN;
-		    }
+		getToken(displayInfo,token); getToken(displayInfo,token);
+		if(!strcmp(token,"menu")) dlRD->visual = RD_MENU;
+		else if(!strcmp(token,"a row of buttons")) dlRD->visual = RD_ROW_OF_BTN;
+		else if(!strcmp(token,"a column of buttons")) dlRD->visual = RD_COL_OF_BTN;
+		else if(!strcmp(token,"invisible")) dlRD->visual = RD_HIDDEN_BTN;
+	    } else {
+		/* display[i] blocks */
+		int idx = -1;
+		if(sscanf(token, "display[%d]", &idx) == 1 &&
+		   idx >= 0 && idx < MAX_RELATED_DISPLAYS) {
+		    int nlevel = 0;
+		    do {
+			tokenType = getToken(displayInfo, token);
+			if(tokenType == T_WORD) {
+			    if(!strcmp(token,"label")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlRD->display[idx].label, token);
+			    } else if(!strcmp(token,"name")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlRD->display[idx].name, token);
+			    } else if(!strcmp(token,"args")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				strcpy(dlRD->display[idx].args, token);
+			    } else if(!strcmp(token,"policy") ||
+                                      !strcmp(token,"mode")) {
+				getToken(displayInfo,token);
+				getToken(displayInfo,token);
+				if(!strcmp(token,stringValueTable[REPLACE_DISPLAY]))
+				    dlRD->display[idx].mode = REPLACE_DISPLAY;
+				else
+				    dlRD->display[idx].mode = ADD_NEW_DISPLAY;
+			    }
+			} else if(tokenType == T_LEFT_BRACE) {
+			    nlevel++;
+			} else if(tokenType == T_RIGHT_BRACE) {
+			    nlevel--;
+			}
+		    } while(nlevel > 0 && tokenType != T_EOF);
+                    if(tokenType == T_RIGHT_BRACE) tokenType = T_WORD;
+		}
 	    }
 	    break;
 	case T_EQUAL:
@@ -750,761 +732,420 @@ DlElement *parseRelatedDisplay(DisplayInfo *displayInfo)
 	default:
 	    break;
 	}
-    } while((tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
-      && (tokenType != T_EOF));
-
+    } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
+      && (tokenType != T_EOF) );
     return dlElement;
-
 }
 
-void writeDlRelatedDisplayEntry(FILE *stream, DlRelatedDisplayEntry *entry,
-  int index, int level)
+
+
+/* ==== Related Display Data dialog (from medmDataDialogsGtk.c) ==== */
+#include "medm.h"
+
+static const char *rdPolicyLabels[] = {
+    "create new display",
+    "replace display",
+    NULL
+};
+
+typedef struct {
+    DisplayInfo *di;
+    DlElement *el;
+    GtkWidget *win;
+    GtkWidget *entries[MAX_RELATED_DISPLAYS][3];
+    GtkWidget *policy[MAX_RELATED_DISPLAYS];
+} MedmRelatedDataDialog;
+
+static void medmDataDialogDestroy(GtkButton *button, gpointer user_data)
 {
-    char indent[16];
-
-    memset(indent,'\t',level);
-    indent[level] = '\0';
-
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    if(MedmUseNewFileFormat) {
-#endif
-	fprintf(stream,"\n%sdisplay[%d] {",indent,index);
-	if(entry->label[0] != '\0')
-	  fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
-	if(entry->name[0] != '\0')
-	  fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->name);
-	if(entry->args[0] != '\0')
-	  fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
-	if(entry->mode != ADD_NEW_DISPLAY)
-	  fprintf(stream,"\n%s\tpolicy=\"%s\"",
-	    indent,stringValueTable[entry->mode]);
-	fprintf(stream,"\n%s}",indent);
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    } else {
-	fprintf(stream,"\n%sdisplay[%d] {",indent,index);
-	fprintf(stream,"\n%s\tlabel=\"%s\"",indent,entry->label);
-	fprintf(stream,"\n%s\tname=\"%s\"",indent,entry->name);
-	fprintf(stream,"\n%s\targs=\"%s\"",indent,entry->args);
-	fprintf(stream,"\n%s}",indent);
-    }
-#endif
+    UNREFERENCED(button);
+    if(user_data) gtk_window_destroy(GTK_WINDOW(user_data));
 }
 
-void writeDlRelatedDisplay(FILE *stream, DlElement *dlElement, int level)
+static gboolean medmDataDialogCloseRequest(GtkWindow *window, gpointer data)
 {
+    UNREFERENCED(data);
+    gtk_window_destroy(window);
+    return TRUE;
+}
+
+static GtkWidget *medmDataDialogMakeWindow(const char *title,
+                                           DisplayInfo *di,
+                                           GtkWidget **scrolled_out,
+                                           GtkWidget **footer_out,
+                                           int defaultW, int defaultH)
+{
+    GtkWidget *win, *outer, *scroll, *footer;
+
+    win = medmGtkCreateUtilityWindow(title);
+    gtk_window_set_transient_for(GTK_WINDOW(win),
+        (di && di->shell && GTK_IS_WINDOW(di->shell)) ?
+            GTK_WINDOW(di->shell) : NULL);
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(win), defaultW, defaultH);
+    gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
+    outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(outer, 8);
+    gtk_widget_set_margin_end(outer, 8);
+    gtk_widget_set_margin_top(outer, 8);
+    gtk_widget_set_margin_bottom(outer, 8);
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+        GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_box_append(GTK_BOX(outer), scroll);
+    footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_halign(footer, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(outer), footer);
+    gtk_window_set_child(GTK_WINDOW(win), outer);
+    *scrolled_out = scroll;
+    *footer_out = footer;
+    return win;
+}
+
+static void dataDialogUndoRefresh(DisplayInfo *di, void *userData)
+{
+    medmUndoRefreshElement(di, userData);
+}
+
+/* ------------------------------------------------------------------ */
+/* Related Display Data                                               */
+/* ------------------------------------------------------------------ */
+static void medmRelatedDataApply(GtkButton *button, gpointer user_data)
+{
+    MedmRelatedDataDialog *ctx = (MedmRelatedDataDialog *)user_data;
+    DlRelatedDisplayEntry updated[MAX_RELATED_DISPLAYS];
+    DlRelatedDisplayEntry oldMain[MAX_RELATED_DISPLAYS];
+    DlRelatedDisplayEntry oldBundle[MAX_RELATED_DISPLAYS];
+    DlRelatedDisplay *rd;
+    MedmUndoPatchBuilder *undo = NULL;
     int i;
-    char indent[16];
-    DlRelatedDisplay *dlRelatedDisplay = dlElement->structure.relatedDisplay;
+    Boolean changed = False;
 
-    memset(indent,'\t',level);
-    indent[level] = '\0';
-
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    if(MedmUseNewFileFormat) {
-#endif
-	fprintf(stream,"\n%s\"related display\" {",indent);
-	writeDlObject(stream,&(dlRelatedDisplay->object),level+1);
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    if((dlRelatedDisplay->display[i].label[0] != '\0') ||
-	      (dlRelatedDisplay->display[i].name[0] != '\0') ||
-	      (dlRelatedDisplay->display[i].args[0] != '\0')) {
-		writeDlRelatedDisplayEntry(stream,
-		  &(dlRelatedDisplay->display[i]),i,level+1);
-	    }
-	}
-	fprintf(stream,"\n%s\tclr=%d",indent,dlRelatedDisplay->clr);
-	fprintf(stream,"\n%s\tbclr=%d",indent,dlRelatedDisplay->bclr);
-	if(dlRelatedDisplay->label[0] != '\0')
-	  fprintf(stream,"\n%s\tlabel=\"%s\"",indent,dlRelatedDisplay->label);
-	if(dlRelatedDisplay->visual != RD_MENU)
-	  fprintf(stream,"\n%s\tvisual=\"%s\"",
-	    indent,stringValueTable[dlRelatedDisplay->visual]);
-	fprintf(stream,"\n%s}",indent);
-#ifdef SUPPORT_0201XX_FILE_FORMAT
-    } else {
-	fprintf(stream,"\n%s\"related display\" {",indent);
-	writeDlObject(stream,&(dlRelatedDisplay->object),level+1);
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    writeDlRelatedDisplayEntry(stream,
-	      &(dlRelatedDisplay->display[i]),i,level+1);
-	}
-	fprintf(stream,"\n%s\tclr=%d",indent,dlRelatedDisplay->clr);
-	fprintf(stream,"\n%s\tbclr=%d",indent,dlRelatedDisplay->bclr);
-	fprintf(stream,"\n%s}",indent);
+    UNREFERENCED(button);
+    if(!ctx || !ctx->di || !ctx->el) return;
+    rd = ctx->el->structure.relatedDisplay;
+    memcpy(updated, rd->display, sizeof(updated));
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        const char *text;
+        guint sel;
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][0]));
+        g_strlcpy(updated[i].label, text ? text : "",
+                  sizeof(updated[i].label));
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][1]));
+        g_strlcpy(updated[i].name, text ? text : "",
+                  sizeof(updated[i].name));
+        text = gtk_editable_get_text(GTK_EDITABLE(ctx->entries[i][2]));
+        g_strlcpy(updated[i].args, text ? text : "",
+                  sizeof(updated[i].args));
+        sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(ctx->policy[i]));
+        updated[i].mode = (sel == 1) ? REPLACE_DISPLAY : ADD_NEW_DISPLAY;
     }
-#endif
-}
-
-static void relatedDisplayButtonPressedCb(Widget w, XtPointer clientData,
-  XtPointer callbackData)
-{
-    DlRelatedDisplayEntry *pEntry = (DlRelatedDisplayEntry *)clientData;
-    DisplayInfo *displayInfo = 0;
-    XEvent *event = ((XmPushButtonCallbackStruct *)callbackData)->event;
-    Boolean replace = False;
-
-  /* See if it was a ctrl-click indicating replace */
-  /* KE: Replace = with == in next line */
-    if(event->type == ButtonPress  &&
-      ((XButtonEvent *)event)->state & ControlMask) {
-	replace = True;
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        if(strcmp(updated[i].label, rd->display[i].label) ||
+           strcmp(updated[i].name, rd->display[i].name) ||
+           strcmp(updated[i].args, rd->display[i].args) ||
+           updated[i].mode != rd->display[i].mode) {
+            changed = True;
+            break;
+        }
     }
-
-#if DEBUG_FONTS
-    print("\nrelatedDisplayButtonPressedCb: displayInfo=%x replace=%s\n",
-      displayInfo,replace?"True":"False");
-#endif
-
-  /* Create the new display */
-    XtVaGetValues(w, XmNuserData, &displayInfo, NULL);
-    relatedDisplayCreateNewDisplay(displayInfo, pEntry, replace);
-}
-
-/* code copied from wmctrl to move window to the current desktop */
-#define MAX_PROPERTY_VALUE_LEN 4096
-
-static char *get_property (Display *disp, Window win,
-        Atom xa_prop_type, char *prop_name, unsigned long *size) {
-    Atom xa_prop_name;
-    Atom xa_ret_type;
-    int ret_format;
-    unsigned long ret_nitems;
-    unsigned long ret_bytes_after;
-    unsigned long tmp_size;
-    unsigned char *ret_prop;
-    char *ret;
-
-    xa_prop_name = XInternAtom(disp, prop_name, False);
-
-    /* MAX_PROPERTY_VALUE_LEN / 4 explanation (XGetWindowProperty manpage):
-     *
-     * long_length = Specifies the length in 32-bit multiples of the
-     *               data to be retrieved.
-     */
-    if (XGetWindowProperty(disp, win, xa_prop_name, 0, MAX_PROPERTY_VALUE_LEN / 4, False,
-            xa_prop_type, &xa_ret_type, &ret_format,
-            &ret_nitems, &ret_bytes_after, &ret_prop) != Success) {
-        return NULL;
+    if(!changed) {
+        gtk_window_destroy(GTK_WINDOW(ctx->win));
+        return;
     }
-
-    if (xa_ret_type != xa_prop_type) {
-        XFree(ret_prop);
-        return NULL;
+    memcpy(oldMain, rd->display, sizeof(oldMain));
+    memcpy(oldBundle, globalResourceBundle.rdData, sizeof(oldBundle));
+    undo = medmUndoPatchBuilderNew(ctx->di, dataDialogUndoRefresh, ctx->el);
+    if(undo) {
+        guint nSel = medmGtkGetSelectionCount(ctx->di);
+        guint j;
+        medmUndoPatchBuilderAdd(undo, rd->display, oldMain, updated,
+                                sizeof(updated));
+        medmUndoPatchBuilderAdd(undo, globalResourceBundle.rdData,
+                                oldBundle, updated, sizeof(updated));
+        for(j = 0; j < nSel; j++) {
+            DlElement *sel = medmGtkGetSelectionElement(ctx->di, j);
+            if(sel && sel != ctx->el && sel->type == DL_RelatedDisplay) {
+                DlRelatedDisplay *rd2 = sel->structure.relatedDisplay;
+                DlRelatedDisplayEntry oldSel[MAX_RELATED_DISPLAYS];
+                memcpy(oldSel, rd2->display, sizeof(oldSel));
+                medmUndoPatchBuilderAdd(undo, rd2->display, oldSel, updated,
+                                        sizeof(updated));
+            }
+        }
     }
-
-    /* null terminate the result to make string handling easier */
-    tmp_size = (ret_format / (32 / sizeof(long))) * ret_nitems;
-    ret = malloc(tmp_size + 1);
-    memcpy(ret, ret_prop, tmp_size);
-    ret[tmp_size] = '\0';
-
-    if (size) {
-        *size = tmp_size;
+    memcpy(rd->display, updated, sizeof(updated));
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        globalResourceBundle.rdData[i] = updated[i];
     }
-
-    XFree(ret_prop);
-    return ret;
-}
-
-static int client_msg(Display *disp, Window win, char *msg,
-    unsigned long data0, unsigned long data1,
-    unsigned long data2, unsigned long data3,
-    unsigned long data4) {
-  XEvent event;
-  long mask = SubstructureRedirectMask | SubstructureNotifyMask;
-
-  event.xclient.type = ClientMessage;
-  event.xclient.serial = 0;
-  event.xclient.send_event = True;
-  event.xclient.message_type = XInternAtom(disp, msg, False);
-  event.xclient.window = win;
-  event.xclient.format = 32;
-  event.xclient.data.l[0] = data0;
-  event.xclient.data.l[1] = data1;
-  event.xclient.data.l[2] = data2;
-  event.xclient.data.l[3] = data3;
-  event.xclient.data.l[4] = data4;
-
-  if (XSendEvent(disp, DefaultRootWindow(disp), False, mask, &event)) {
-    return EXIT_SUCCESS;
-  }
-  else {
-    return EXIT_FAILURE;
-  }
-}
-
-void window_to_desktop (Display *disp, Window win) {
-  unsigned long *cur_desktop = NULL;
-  Window root = DefaultRootWindow(disp);
-  int desktop;
-
-  if (! (cur_desktop = (unsigned long *)get_property(disp, root, XA_CARDINAL, "_NET_CURRENT_DESKTOP", NULL))) {
-    if (! (cur_desktop = (unsigned long *)get_property(disp, root, XA_CARDINAL, "_WIN_WORKSPACE", NULL))) {
-      return;
-    }
-  }
-  desktop = *cur_desktop;
-  free(cur_desktop);
-  client_msg(disp, win, "_NET_WM_DESKTOP", (unsigned long)desktop, 0, 0, 0, 0);
-  client_msg(disp, win, "_NET_ACTIVE_WINDOW", (unsigned long)desktop, 0, 0, 0, 0);
-  return;
-}
-/* end wmctrl code */
-
-void relatedDisplayCreateNewDisplay(DisplayInfo *displayInfo,
-  DlRelatedDisplayEntry *pEntry, Boolean replaceDisplay)
-{
-    DisplayInfo *existingDisplayInfo;
-    FILE *filePtr;
-    char *argsString, token[MAX_TOKEN_LENGTH];
-    char filename[MAX_TOKEN_LENGTH];
-    char processedArgs[2*MAX_TOKEN_LENGTH];
-
-    strncpy(filename, pEntry->name, MAX_TOKEN_LENGTH);
-    filename[MAX_TOKEN_LENGTH-1] = '\0';
-    argsString = pEntry->args;
-
-#if DEBUG_FONTS
-    print("relatedDisplayCreateNewDisplay: displayInfo=%x replaceDisplay=%s\n"
-      "  filename=%s\n",
-      displayInfo,replaceDisplay?"True":"False",filename);
-#endif
-
-  /*
-   * if we want to be able to have RD's inherit their parent's
-   *   macro-substitutions, then we must perform any macro substitution on
-   *   this argument string in this displayInfo's context before passing
-   *   it to the created child display
-   */
-    if(globalDisplayListTraversalMode == DL_EXECUTE) {
-	performMacroSubstitutions(displayInfo, argsString, processedArgs,
-          2*MAX_TOKEN_LENGTH);
-      /* Check for an existing display */
-	existingDisplayInfo = NULL;
-	if(popupExistingDisplay) {
-	    existingDisplayInfo = findDisplay(filename, processedArgs,
-	      displayInfo->dlFile->name);
-	    if(existingDisplayInfo) {
-		DisplayInfo *cdi;
-
-	      /* Remove the old one if appropriate */
-		if(replaceDisplay || (pEntry->mode == REPLACE_DISPLAY &&
-		  displayInfo != existingDisplayInfo)) {
-		    closeDisplay(displayInfo->shell);
-		}
-
-	      /* Make the existing one be the current one */
-		cdi = currentDisplayInfo = existingDisplayInfo;
-#if 0
-	      /* KE: Doesn't work on WIN32 */
-		XtPopdown(currentDisplayInfo->shell);
-		XtPopup(currentDisplayInfo->shell,XtGrabNone);
-#else
-		if(cdi && cdi->shell && XtIsRealized(cdi->shell)) {
-		    XMapRaised(display, XtWindow(cdi->shell));
-                    window_to_desktop (display, XtWindow(cdi->shell));
-		}
-#endif
-	      /* Refresh the display list dialog box */
-		refreshDisplayListDlg();
-		return;
-	    }
-	}
-
-      /* There is no existing display to use.  Try to find a file,
-         passing the parent's path. */
-	filePtr = dmOpenUsableFile(filename, displayInfo->dlFile->name);
-	if(filePtr == NULL) {
-	    snprintf(token, sizeof(token),
-	      "Cannot open related display:\n  %s\nCheck %s\n",
-	      filename, "EPICS_DISPLAY_PATH");
-	    dmSetAndPopupWarningDialog(displayInfo,token,"OK",NULL,NULL);
-	    medmPostMsg(1,token);
-	} else {
-	    if(replaceDisplay || pEntry->mode == REPLACE_DISPLAY) {
-	      /* Don't look for an existing one.  Just reparse this one. */
-		dmDisplayListParse(displayInfo,filePtr,processedArgs,
-		  filename,NULL,(Boolean)True);
-	    } else {
-		dmDisplayListParse(NULL,filePtr,processedArgs,
-		  filename,NULL,(Boolean)True);
-	    }
-	    fclose(filePtr);
-
-	  /* Refresh the display list dialog box */
-	    refreshDisplayListDlg();
-	}
-    }
-}
-
-static void relatedDisplayActivate(Widget w, XtPointer cd, XtPointer cbs)
-{
-    int buttonType = (intptr_t)cd;
-    int i;
-
-    UNREFERENCED(w);
-    UNREFERENCED(cbs);
-
-    switch(buttonType) {
-    case RD_APPLY_BTN:
-      /* Commit changes in matrix to global matrix array data */
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    char *tmp = NULL;
-	    tmp = XmTextFieldGetString(table[i][0]);
-	    if(tmp) {
-		strcpy(globalResourceBundle.rdData[i].label, tmp);
-		XtFree(tmp);
-	    }
-	    tmp = XmTextFieldGetString(table[i][1]);
-	    if(tmp) {
-		strcpy(globalResourceBundle.rdData[i].name, tmp);
-		XtFree(tmp);
-	    }
-	    tmp = XmTextFieldGetString(table[i][2]);
-	    if(tmp) {
-		strcpy(globalResourceBundle.rdData[i].args, tmp);
-		XtFree(tmp);
-	    }
-	    if(XmToggleButtonGetState(table[i][3])) {
-		globalResourceBundle.rdData[i].mode = REPLACE_DISPLAY;
-	    } else {
-		globalResourceBundle.rdData[i].mode = ADD_NEW_DISPLAY;
-	    }
-	}
-	if(currentDisplayInfo) {
-	    DlElement *dlElement =
-	      FirstDlElement(currentDisplayInfo->selectedDlElementList);
-	    while(dlElement) {
-		if(dlElement->structure.element->type == DL_RelatedDisplay) {
-		    updateElementFromGlobalResourceBundle(
-		      dlElement->structure.element);
-		}
-		dlElement = dlElement->next;
-	    }
-	}
-	medmMarkDisplayBeingEdited(currentDisplayInfo);
-	XtPopdown(relatedDisplayS);
-	break;
-    case RD_CLOSE_BTN:
-	if(XtClass(w) == xmPushButtonWidgetClass) {
-	    XtPopdown(relatedDisplayS);
-	}
-	break;
-    }
-}
-
-/* Create related display data dialog */
-Widget createRelatedDisplayDataDialog(Widget parent)
-{
-    Widget shell, applyButton, closeButton;
-    Dimension cWidth, cHeight, aWidth, aHeight;
-    Arg args[12];
-    int i, nargs;
-
-/*
- * now create the interface
- *
- *         label | name | args | mode
- *         --------------------------
- *      1 |  A      B      C      D
- *      2 |
- *      3 |
- *         ...
- *     OK     CANCEL
- */
-
-  /* Create form dialog (rdForm) */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNautoUnmanage,False); nargs++;
-    XtSetArg(args[nargs],XmNmarginHeight,8); nargs++;
-    XtSetArg(args[nargs],XmNmarginWidth,8); nargs++;
-    XtSetArg(args[nargs],XmNdialogStyle,XmDIALOG_PRIMARY_APPLICATION_MODAL);
-    nargs++;
-    rdForm = XmCreateFormDialog(parent,"relatedDisplayDataF",args,nargs);
-
-  /* Set values for the shell parent of the form */
-    shell = XtParent(rdForm);
-    XtVaSetValues(shell,
-      XmNtitle,"Related Display Data",
-#if OMIT_RESIZE_HANDLES
-      XmNmwmDecorations,MWM_DECOR_ALL|MWM_DECOR_RESIZEH,
-    /* KE: The following is necessary for Exceed, which turns off the
-       resize function with the handles.  It should not be necessary */
-      XmNmwmFunctions, MWM_FUNC_ALL,
-#endif
-      NULL);
-    XmAddWMProtocolCallback(shell,WM_DELETE_WINDOW,
-      relatedDisplayActivate,(XtPointer)RD_CLOSE_BTN);
-#if DEBUG_COMPOSITE
     {
-	Widget w=rdForm;
-	Window win=XtWindow(w);
-
-	int i=0;
-
-	while(1) {
-	    print("%4d w=%x win=%x",i++,w,win);
-	    if(w == mainShell) {
-		print(" (mainShell)\n");
-		break;
-	    } else if(w == shell) {
-		print(" (shell)\n");
-	    } else if(w == rdForm) {
-		print(" (rdForm)\n");
-	    } else if(w == parent) {
-		print(" (parent)\n");
-	    } else {
-		print("\n");
-	    }
-	    w=XtParent(w);
-	    win=XtWindow(w);
-	}
+        guint nSel = medmGtkGetSelectionCount(ctx->di);
+        guint j;
+        for(j = 0; j < nSel; j++) {
+            DlElement *sel = medmGtkGetSelectionElement(ctx->di, j);
+            if(sel && sel != ctx->el && sel->type == DL_RelatedDisplay) {
+                DlRelatedDisplay *rd2 = sel->structure.relatedDisplay;
+                memcpy(rd2->display, updated, sizeof(updated));
+                if(sel->run && sel->run->execute) {
+                    sel->run->execute(ctx->di, sel);
+                }
+            }
+        }
     }
-#endif
-
-  /* rdMatrix */
-    nargs = 0;
-    rdMatrix = XtVaCreateManagedWidget("rdMatrix",
-      xmRowColumnWidgetClass,rdForm,
-      XmNpacking, XmPACK_COLUMN,
-      XmNorientation,XmHORIZONTAL,
-      XmNnumColumns, MAX_RELATED_DISPLAYS + 1,
-      NULL);
-  /* create column label */
-    XtVaCreateManagedWidget("Display Label",
-      xmLabelWidgetClass, rdMatrix,
-      XmNalignment, XmALIGNMENT_CENTER,
-      NULL);
-    XtVaCreateManagedWidget("Display File",
-      xmLabelWidgetClass, rdMatrix,
-      XmNalignment, XmALIGNMENT_CENTER,
-      NULL);
-    XtVaCreateManagedWidget("Arguments",
-      xmLabelWidgetClass, rdMatrix,
-      XmNalignment, XmALIGNMENT_CENTER,
-      NULL);
-    XtVaCreateManagedWidget("Policy",
-      xmLabelWidgetClass, rdMatrix,
-      XmNalignment, XmALIGNMENT_CENTER,
-      NULL);
-    for(i=0; i<MAX_RELATED_DISPLAYS; i++) {
-	table[i][0] = XtVaCreateManagedWidget("label",
-	  xmTextFieldWidgetClass, rdMatrix, NULL);
-	table[i][1] = XtVaCreateManagedWidget("display",
-	  xmTextFieldWidgetClass, rdMatrix, NULL);
-	table[i][2] = XtVaCreateManagedWidget("arguments",
-	  xmTextFieldWidgetClass, rdMatrix, NULL);
-	table[i][3] = XtVaCreateManagedWidget("Remove Parent Display",
-	  xmToggleButtonWidgetClass, rdMatrix,
-	  XmNshadowThickness, 0,
-	  NULL);
+    if(undo) medmUndoPatchBuilderCommit(undo);
+    medmMarkDisplayBeingEdited(ctx->di);
+    if(ctx->el->run && ctx->el->run->execute) {
+        ctx->el->run->execute(ctx->di, ctx->el);
     }
-
-  /* Close Button */
-    closeButton = XtVaCreateWidget("Cancel",
-      xmPushButtonWidgetClass, rdForm,
-      NULL);
-    XtAddCallback(closeButton,XmNactivateCallback,
-      relatedDisplayActivate,(XtPointer)RD_CLOSE_BTN);
-    XtManageChild(closeButton);
-
-  /* Apply Button */
-    applyButton = XtVaCreateWidget("Apply",
-      xmPushButtonWidgetClass, rdForm,
-      NULL);
-    XtAddCallback(applyButton,XmNactivateCallback,
-      relatedDisplayActivate,(XtPointer)RD_APPLY_BTN);
-    XtManageChild(applyButton);
-
-  /* Make APPLY and CLOSE buttons same size */
-    XtVaGetValues(closeButton,XmNwidth,&cWidth,XmNheight,&cHeight,NULL);
-    XtVaGetValues(applyButton,XmNwidth,&aWidth,XmNheight,&aHeight,NULL);
-    XtVaSetValues(closeButton,XmNwidth,MAX(cWidth,aWidth),
-      XmNheight,MAX(cHeight,aHeight),NULL);
-
-  /* Make the APPLY button the default for the form */
-    XtVaSetValues(rdForm,XmNdefaultButton,applyButton,NULL);
-
-  /* Do form layout */
-
-  /* rdMatrix */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNleftAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNrightAttachment,XmATTACH_FORM); nargs++;
-    XtSetValues(rdMatrix,args,nargs);
-
-  /* Apply */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_WIDGET); nargs++;
-    XtSetArg(args[nargs],XmNtopWidget,rdMatrix); nargs++;
-    XtSetArg(args[nargs],XmNtopOffset,12); nargs++;
-    XtSetArg(args[nargs],XmNleftAttachment,XmATTACH_POSITION); nargs++;
-    XtSetArg(args[nargs],XmNleftPosition,30); nargs++;
-    XtSetArg(args[nargs],XmNbottomAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNbottomOffset,12); nargs++;
-    XtSetValues(applyButton,args,nargs);
-
-  /* Close */
-    nargs = 0;
-    XtSetArg(args[nargs],XmNtopAttachment,XmATTACH_WIDGET); nargs++;
-    XtSetArg(args[nargs],XmNtopWidget,rdMatrix); nargs++;
-    XtSetArg(args[nargs],XmNtopOffset,12); nargs++;
-    XtSetArg(args[nargs],XmNrightAttachment,XmATTACH_POSITION); nargs++;
-    XtSetArg(args[nargs],XmNrightPosition,70); nargs++;
-    XtSetArg(args[nargs],XmNbottomAttachment,XmATTACH_FORM); nargs++;
-    XtSetArg(args[nargs],XmNbottomOffset,12); nargs++;
-    XtSetValues(closeButton,args,nargs);
-
-    XtManageChild(rdForm);
-
-    return shell;
+    medmRequestRedraw(ctx->di);
+    medmResourcePaletteRefresh();
+    gtk_window_destroy(GTK_WINDOW(ctx->win));
 }
 
+void medmShowRelatedDisplayDataDialog(DisplayInfo *di, DlElement *el)
+{
+    MedmRelatedDataDialog *ctx;
+    GtkWidget *win, *scroll, *footer, *grid, *cancel, *apply;
+    static const char *headers[4] = {
+        "Display Label", "Display File", "Arguments", "Policy"
+    };
+    DlRelatedDisplay *rd;
+    int i, c;
+
+    if(!di || !el || el->type != DL_RelatedDisplay) return;
+    rd = el->structure.relatedDisplay;
+    ctx = (MedmRelatedDataDialog *)calloc(1, sizeof(MedmRelatedDataDialog));
+    if(!ctx) return;
+    ctx->di = di;
+    ctx->el = el;
+    win = medmDataDialogMakeWindow("Related Display Data", di,
+                                   &scroll, &footer, 615, 560);
+    ctx->win = win;
+    g_object_set_data_full(G_OBJECT(win), "medm-rd-data", ctx, free);
+
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 2);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 4);
+    gtk_widget_set_hexpand(grid, TRUE);
+
+    for(c = 0; c < 4; c++) {
+        GtkWidget *label = gtk_label_new(headers[c]);
+        gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+        gtk_grid_attach(GTK_GRID(grid), label, c + 1, 0, 1, 1);
+    }
+    for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
+        char rowLabel[16];
+        GtkWidget *row;
+        GtkWidget *entry;
+
+        snprintf(rowLabel, sizeof(rowLabel), "%d", i + 1);
+        row = gtk_label_new(rowLabel);
+        gtk_widget_set_halign(row, GTK_ALIGN_END);
+        gtk_grid_attach(GTK_GRID(grid), row, 0, i + 1, 1, 1);
+
+        for(c = 0; c < 3; c++) {
+            entry = gtk_entry_new();
+            gtk_widget_set_hexpand(entry, TRUE);
+            gtk_editable_set_width_chars(GTK_EDITABLE(entry), 10);
+            gtk_widget_set_size_request(entry, 140, -1);
+            if(c == 0) gtk_editable_set_text(GTK_EDITABLE(entry),
+                                             rd->display[i].label);
+            else if(c == 1) gtk_editable_set_text(GTK_EDITABLE(entry),
+                                                  rd->display[i].name);
+            else gtk_editable_set_text(GTK_EDITABLE(entry),
+                                       rd->display[i].args);
+            gtk_grid_attach(GTK_GRID(grid), entry, c + 1, i + 1, 1, 1);
+            ctx->entries[i][c] = entry;
+        }
+        ctx->policy[i] = gtk_drop_down_new_from_strings(rdPolicyLabels);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(ctx->policy[i]),
+            rd->display[i].mode == REPLACE_DISPLAY ? 1 : 0);
+        gtk_grid_attach(GTK_GRID(grid), ctx->policy[i], 4, i + 1, 1, 1);
+    }
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), grid);
+
+    cancel = gtk_button_new_with_label("Cancel");
+    apply = gtk_button_new_with_label("Apply");
+    gtk_box_append(GTK_BOX(footer), cancel);
+    gtk_box_append(GTK_BOX(footer), apply);
+
+    g_signal_connect(cancel, "clicked",
+                     G_CALLBACK(medmDataDialogDestroy), win);
+    g_signal_connect(apply, "clicked",
+                     G_CALLBACK(medmRelatedDataApply), ctx);
+    g_signal_connect(win, "close-request",
+                     G_CALLBACK(medmDataDialogCloseRequest), NULL);
+    gtk_window_present(GTK_WINDOW(win));
+}
+
+/* ==== merged from medmHiddenMarkersGtk.c ==== */
+/*************************************************************************\
+* Copyright (c) 2002 The University of Chicago, as Operator of Argonne
+* National Laboratory.
+* Copyright (c) 2002 The Regents of the University of California, as
+* Operator of Los Alamos National Laboratory.
+* This file is distributed subject to a Software License Agreement found
+* in the file LICENSE that is included with this distribution.
+\*************************************************************************/
 /*
- * access function (for file-scoped globals, etc) to udpate the
- *  related display data dialog with the values currently in
- *  globalResourceBundle
+ * GTK4 hidden-button markers for Related Display objects with the
+ * "hidden button" visual (RD_HIDDEN_BTN).
+ *
+ * Mirrors the original medmRelatedDisplay.c/markHiddenButtons and
+ * xc/Marquee.c behavior: count hidden Related Display objects
+ * depth-first, show a warning if there are none, otherwise blink a
+ * 1-pixel white/black border around each hidden button every 500 ms.
  */
-void updateRelatedDisplayDataDialog()
-{
-    int i;
 
-    if(rdMatrix) {
-	for(i = 0; i < MAX_RELATED_DISPLAYS; i++) {
-	    XmTextFieldSetString(table[i][0],
-	      globalResourceBundle.rdData[i].label);
-	    XmTextFieldSetString(table[i][1],
-	      globalResourceBundle.rdData[i].name);
-	    XmTextFieldSetString(table[i][2],
-	      globalResourceBundle.rdData[i].args);
-	    if(globalResourceBundle.rdData[i].mode == REPLACE_DISPLAY) {
-		XmToggleButtonSetState(table[i][3],True,False);
-	    } else {
-		XmToggleButtonSetState(table[i][3],False,False);
-	    }
-	}
+#include "medm.h"
+
+typedef struct {
+    guint   source;
+    Boolean phase;   /* True = white, False = black (initial white) */
+    int     count;
+} MedmMarkerState;
+
+static GHashTable *markerStates = NULL;
+
+static void freeMarkerState(gpointer data)
+{
+    MedmMarkerState *state = (MedmMarkerState *)data;
+    if(state) {
+        if(state->source) medmRemoveSource(state->source);
+        g_free(state);
     }
 }
 
-void relatedDisplayDataDialogPopup(Widget w)
+static void ensureMarkerTable(void)
 {
-    if(relatedDisplayS == NULL) {
-	relatedDisplayS = createRelatedDisplayDataDialog(w);
+    if(!markerStates) {
+        markerStates = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                             NULL, freeMarkerState);
     }
-  /* update related display data from globalResourceBundle */
-    updateRelatedDisplayDataDialog();
-    XtManageChild(rdForm);
-    XtPopup(relatedDisplayS,XtGrabNone);
 }
 
-static void relatedDisplayInheritValues(ResourceBundle *pRCB, DlElement *p)
+static int countHiddenButtonsList(DlList *list)
 {
-    DlRelatedDisplay *dlRelatedDisplay = p->structure.relatedDisplay;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlRelatedDisplay->clr),
-      BCLR_RC,       &(dlRelatedDisplay->bclr),
-      -1);
+    DlElement *pE;
+    int count = 0;
+
+    if(!list) return 0;
+    pE = list->head ? list->head->next : NULL;
+    while(pE) {
+        if(pE->type == DL_Composite && pE->structure.composite &&
+           pE->structure.composite->dlElementList) {
+            count += countHiddenButtonsList(
+                pE->structure.composite->dlElementList);
+        } else if(pE->type == DL_RelatedDisplay &&
+                  pE->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
+            count++;
+        }
+        pE = pE->next;
+    }
+    return count;
 }
 
-static void relatedDisplayGetValues(ResourceBundle *pRCB, DlElement *p)
-{
-    DlRelatedDisplay *dlRelatedDisplay = p->structure.relatedDisplay;
-    medmGetValues(pRCB,
-      X_RC,          &(dlRelatedDisplay->object.x),
-      Y_RC,          &(dlRelatedDisplay->object.y),
-      WIDTH_RC,      &(dlRelatedDisplay->object.width),
-      HEIGHT_RC,     &(dlRelatedDisplay->object.height),
-      CLR_RC,        &(dlRelatedDisplay->clr),
-      BCLR_RC,       &(dlRelatedDisplay->bclr),
-      RD_LABEL_RC,   &(dlRelatedDisplay->label),
-      RD_VISUAL_RC,  &(dlRelatedDisplay->visual),
-      RDDATA_RC,     &(dlRelatedDisplay->display),
-      -1);
-}
-
-static void relatedDisplaySetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlRelatedDisplay *dlRelatedDisplay = p->structure.relatedDisplay;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlRelatedDisplay->bclr),
-      -1);
-}
-
-static void relatedDisplaySetForegroundColor(ResourceBundle *pRCB, DlElement *p)
-{
-    DlRelatedDisplay *dlRelatedDisplay = p->structure.relatedDisplay;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlRelatedDisplay->clr),
-      -1);
-}
-
-/*** Hidden button marking routines ***/
-
-void markHiddenButtons(DisplayInfo *displayInfo)
+static void drawHiddenMarkersList(DlList *list, cairo_t *cr,
+                                  Boolean white)
 {
     DlElement *pE;
 
-  /* Don't do anything if the displayInfo is invalid */
-    if(!displayInfo) return;
+    if(!list) return;
+    pE = list->head ? list->head->next : NULL;
+    while(pE) {
+        if(pE->type == DL_Composite && pE->structure.composite &&
+           pE->structure.composite->dlElementList) {
+            drawHiddenMarkersList(pE->structure.composite->dlElementList,
+                                  cr, white);
+        } else if(pE->type == DL_RelatedDisplay &&
+                  pE->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
+            DlObject *obj = &pE->structure.relatedDisplay->object;
+            double x = obj->x - 1.0;
+            double y = obj->y - 1.0;
+            double w = obj->width + 2.0;
+            double h = obj->height + 2.0;
 
-  /* This is a toggle */
-    if(displayInfo->nMarkerWidgets) {
-      /* They are on.  Turn them off */
-	markerWidgetsDestroy(displayInfo);
-    } else {
-      /* They are off.  Turn them on */
-      /* Count the number of hidden buttons */
-	pE = FirstDlElement(displayInfo->dlElementList);
-	while(pE) {
-	    displayInfo->nMarkerWidgets += countHiddenButtons(pE);
-
-	    pE = pE->next;
-	}
-
-      /* Popup a dialog and return if there are no hidden buttons */
-	if(!displayInfo->nMarkerWidgets) {
-	    char token[MAX_TOKEN_LENGTH];
-
-	    sprintf(token,
-	      "There are no hidden buttons in this display.");
-	    dmSetAndPopupWarningDialog(displayInfo, token, "OK", NULL, NULL);
-	    return;
-	}
-
-      /* Allocate space for the list of widgets */
-	displayInfo->markerWidgetList =
-	  (Widget *)malloc(displayInfo->nMarkerWidgets*sizeof(Widget));
-	if(!displayInfo->markerWidgetList) {
-	    displayInfo->nMarkerWidgets = 0;
-	    medmPrintf(1,"\nmarkHiddenButtons: Cannot create widget list\n");
-	    return;
-	}
-
-      /* Create the marker widgets */
-#ifdef WIN32
-      /* Seems to take a long time on WIN32 */
-	XDefineCursor(display,XtWindow(displayInfo->drawingArea),watchCursor);
-	XFlush(display);
-#endif
-	displayInfo->nMarkerWidgets = 0;
-	pE = FirstDlElement(displayInfo->dlElementList);
-	while(pE) {
-	    createMarkerWidgets(displayInfo, pE);
-
-	    pE = pE->next;
-	}
-#ifdef WIN32
-	XUndefineCursor(display,XtWindow(displayInfo->drawingArea));
-#endif
+            /* A transparent Marquee widget with a 1-pixel border around
+               the hidden button: x-1, y-1, width+2, height+2. */
+            cairo_save(cr);
+            if(white) {
+                cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+            } else {
+                cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+            }
+            cairo_rectangle(cr, x, y, w, 1.0);
+            cairo_rectangle(cr, x, y + h - 1.0, w, 1.0);
+            cairo_rectangle(cr, x, y, 1.0, h);
+            cairo_rectangle(cr, x + w - 1.0, y, 1.0, h);
+            cairo_fill(cr);
+            cairo_restore(cr);
+        }
+        pE = pE->next;
     }
 }
 
-static int countHiddenButtons(DlElement *dlElement)
+static gboolean markerBlinkCb(gpointer data)
 {
-    DlElement *pE;
-    int nargs = 0;
+    DisplayInfo *di = (DisplayInfo *)data;
+    MedmMarkerState *state;
 
-    if(dlElement->type == DL_Composite) {
-	pE = FirstDlElement(dlElement->structure.composite->dlElementList);
-	while(pE) {
-	    if(pE->type == DL_Composite) {
-		nargs+=countHiddenButtons(pE);
-	    } else if(pE->type == DL_RelatedDisplay &&
-	      pE->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
-		nargs++;
-	    }
-	    pE = pE->next;
-	}
-    } else if(dlElement->type == DL_RelatedDisplay &&
-      dlElement->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
-	nargs++;
-    }
-
-    return(nargs);
+    if(!markerStates || !di) return G_SOURCE_REMOVE;
+    state = (MedmMarkerState *)g_hash_table_lookup(markerStates, di);
+    if(!state) return G_SOURCE_REMOVE;
+    state->phase = state->phase ? False : True;
+    medmRequestRedraw(di);
+    return G_SOURCE_CONTINUE;
 }
 
-static void createMarkerWidgets(DisplayInfo *displayInfo, DlElement *dlElement)
+void medmHiddenMarkersCleanup(DisplayInfo *di)
 {
-    DlElement *pE;
-
-    if(dlElement->type == DL_Composite) {
-	pE = FirstDlElement(dlElement->structure.composite->dlElementList);
-	while(pE) {
-	    if(pE->type == DL_Composite) {
-		createMarkerWidgets(displayInfo, pE);
-	    } else if(pE->type == DL_RelatedDisplay &&
-	      pE->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
-		createMarkerWidget(displayInfo, pE);
-	    }
-	    pE = pE->next;
-	}
-    } else if(dlElement->type == DL_RelatedDisplay &&
-      dlElement->structure.relatedDisplay->visual == RD_HIDDEN_BTN) {
-	createMarkerWidget(displayInfo, dlElement);
+    if(!di) return;
+    if(markerStates) {
+        g_hash_table_remove(markerStates, di);
     }
+    di->hiddenMarkersOn = False;
+    di->nMarkerWidgets = 0;
 }
 
-static void createMarkerWidget(DisplayInfo *displayInfo, DlElement *dlElement)
+void markHiddenButtons(DisplayInfo *di)
 {
-    DlObject *pO = &(dlElement->structure.composite->object);
-    int nargs;
-    Arg args[10];
-    Widget w;
-    int x, y, width, height;
+    MedmMarkerState *state;
+    int count;
 
-  /* Make the marquee surround the hidden button */
-    x = pO->x - 1;
-    y = pO->y - 1;
-    width = pO->width + 2;
-    height = pO->height + 2;
+    if(!di) return;
+    ensureMarkerTable();
+    state = (MedmMarkerState *)g_hash_table_lookup(markerStates, di);
+    if(state || di->hiddenMarkersOn || di->nMarkerWidgets > 0) {
+        medmHiddenMarkersCleanup(di);
+        medmRequestRedraw(di);
+        return;
+    }
 
-    nargs = 0;
-    XtSetArg(args[nargs], XmNx, x); nargs++;
-    XtSetArg(args[nargs], XmNy, y); nargs++;
-    XtSetArg(args[nargs], XmNwidth, width); nargs++;
-    XtSetArg(args[nargs], XmNheight, height); nargs++;
-    XtSetArg(args[nargs], XmNforeground, WhitePixel(display,screenNum));
-    nargs++;
-    XtSetArg(args[nargs], XmNbackground, BlackPixel(display,screenNum));
-    nargs++;
-    XtSetArg(args[nargs], XtNborderWidth, 0); nargs++;
-#if !USE_MARQUEE
-    XtSetArg(args[nargs], XtNblinkTime, 0); nargs++;
-    XtSetArg(args[nargs], XtNtransparent, False); nargs++;
-#endif
-    w=XtCreateManagedWidget("marquee", marqueeWidgetClass,
-      displayInfo->drawingArea, args, nargs);
-    displayInfo->markerWidgetList[displayInfo->nMarkerWidgets++] = w;
+    count = countHiddenButtonsList(di->dlElementList);
+    if(count == 0) {
+        medmShowMessageDialog(di, "Warning",
+            "There are no hidden buttons in this display.");
+        return;
+    }
+
+    state = (MedmMarkerState *)g_new0(MedmMarkerState, 1);
+    if(!state) return;
+    state->phase = True;
+    state->count = count;
+    state->source = g_timeout_add(500, markerBlinkCb, di);
+    g_hash_table_insert(markerStates, di, state);
+    di->hiddenMarkersOn = True;
+    di->nMarkerWidgets = count;
+    medmRequestRedraw(di);
 }
 
-static void markerWidgetsDestroy(DisplayInfo *displayInfo)
+void medmHiddenMarkersDraw(DisplayInfo *di, cairo_t *cr)
 {
-    int i;
-    int nWidgets = displayInfo->nMarkerWidgets;
-    Widget *widgets = displayInfo->markerWidgetList;
+    MedmMarkerState *state;
 
-#ifdef WIN32
-      /* Seems to take a long time on WIN32 */
-	XDefineCursor(display,XtWindow(displayInfo->drawingArea),watchCursor);
-	XFlush(display);
-#endif
-  /* Unmap them to be sure */
-    for(i=0; i < nWidgets; i++) {
-	XtUnmapWidget(widgets[i]);
-    }
-    XFlush(display);
-
-  /* Destroy them */
-    for(i=0; i < nWidgets; i++) {
-	XtDestroyWidget(widgets[i]);
-    }
-    if(widgets) {
-	free((char *)widgets);
-	displayInfo->markerWidgetList = NULL;
-    }
-    displayInfo->nMarkerWidgets = 0;
-#ifdef WIN32
-	XUndefineCursor(display,XtWindow(displayInfo->drawingArea));
-#endif
+    if(!di || !cr || !di->hiddenMarkersOn || !markerStates) return;
+    state = (MedmMarkerState *)g_hash_table_lookup(markerStates, di);
+    if(!state) return;
+    drawHiddenMarkersList(di->dlElementList, cr, state->phase);
 }

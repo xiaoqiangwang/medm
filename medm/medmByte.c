@@ -6,264 +6,240 @@
 * This file is distributed subject to a Software License Agreement found
 * in the file LICENSE that is included with this distribution.
 \*************************************************************************/
-/*****************************************************************************
- *
- *     Original Author : David M. Wetherholt (CEBAF) & Mark Anderson
- *     Second Author   : Frederick Vong
- *     Third Author    : Kenneth Evans, Jr.
- *
- *****************************************************************************
-*/
-
-#define DEBUG_SIZE 0
+/*
+ * GTK4/Cairo implementations of MEDM Byte monitor, Wheel Switch and
+ * Composite objects.
+ */
 
 #include "medm.h"
-
-/* Function Prototypes */
-
-/* KE: Note that the following functions are really defined in xc/Byte.c as:
- * e.g. void XcBYUpdateByteForeground(ByteWidget w, unsigned long pixel);
- * but this is how they are being used and what avoids warnings.
+/*
+ * GTK4/Cairo Byte monitor (original medmByte.c filename).
  */
-void XcBYUpdateByteForeground(Widget w, unsigned long pixel);
-void XcBYUpdateValue(Widget w, XcVType *value);
 
-static void byteUpdateValueCb(XtPointer cd);
-static void byteDraw(XtPointer cd);
-static void byteDestroyCb(XtPointer cd);
-static void byteGetRecord(XtPointer, Record **, int *);
-static void byteGetValues(ResourceBundle *pRCB, DlElement *p);
-static void byteInheritValues(ResourceBundle *pRCB, DlElement *p);
-static void byteSetBackgroundColor(ResourceBundle *pRCB, DlElement *p);
-static void byteSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
+#include "medm.h"
+#include <float.h>
 
+static DlDispatchTable byteDlDispatchTableGtk;
+
+/* ================================================================== */
+/* Byte monitor                                                       */
+/* ================================================================== */
 typedef struct _MedmByte {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+    DlElement        *dlElement;
     Record           *record;
+    DisplayInfo      *displayInfo;
 } MedmByte;
 
-static DlDispatchTable byteDlDispatchTable = {
-    createDlByte,
-    NULL,
-    executeDlByte,
-    hideDlByte,
-    writeDlByte,
-    NULL,
-    byteGetValues,
-    byteInheritValues,
-    byteSetBackgroundColor,
-    byteSetForegroundColor,
-    genericMove,
-    genericScale,
-    genericOrient,
-    NULL,
-    NULL};
+static void byteUpdateValueCb(XtPointer cd)
+{
+    Record *pR = (Record *)cd;
+    MedmByte *pb = (MedmByte *)pR->clientData;
+    if(pb && pb->displayInfo) medmRequestRedraw(pb->displayInfo);
+}
 
+static void byteCleanup(DlElement *dlElement)
+{
+    MedmByte *pb;
 
-void executeDlByte(DisplayInfo *displayInfo, DlElement *dlElement) {
-/****************************************************************************
- * Execute DL Byte                                                          *
- ****************************************************************************/
-    Arg args[30];
-    int n;
-    int usedHeight, usedCharWidth, bestSize, preferredHeight;
-    Widget localWidget;
-    MedmByte *pb = NULL;
-    DlByte *dlByte = dlElement->structure.byte;
+    if(!dlElement) return;
+    pb = (MedmByte *)dlElement->data;
+    if(pb) {
+        if(pb->record) medmDestroyRecord(pb->record);
+        dlElement->data = NULL;
+        free((char *)pb);
+    }
+    dlElement->widget = NULL;
+}
 
-  /* Don't do anyting if the element is hidden */
+static void byteDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlByte *dlByte;
+
+    if(!dlElement) return;
+    dlByte = dlElement->structure.byte;
+    byteCleanup(dlElement);
+    free((char *)dlByte);
+    destroyDlElement(displayInfo, dlElement);
+}
+
+static void byteFillRect(cairo_t *cr, int x, int y, int w, int h, Pixel color)
+{
+    if(w <= 0 || h <= 0) return;
+    cairo_save(cr);
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+    medmSetSourcePixel(cr, color);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_fill(cr);
+    cairo_restore(cr);
+}
+
+static void byteDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                            cairo_t *cr)
+{
+    DlByte *dlByte;
+    MedmByte *pb;
+    DlObject *obj;
+    Record *pr;
+    Pixel fg, bg;
+    int nSeg, iBit, i, isSet;
+    Boolean reverse;
+    unsigned long iVal = 0;
+    double delta;
+    int x1, y1, x2, y2, i1, i2, iDelta;
+    int width, height;
+    Boolean vertical;
+    const Pixel black = MEDM_RGB(0, 0, 0);
+
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlByte = dlElement->structure.byte;
+    pb = (MedmByte *)dlElement->data;
+    obj = &dlByte->object;
+    pr = pb ? pb->record : NULL;
+
+    fg = displayInfo->colormap ? displayInfo->colormap[dlByte->monitor.clr] :
+        MEDM_RGB(0,0,0);
+    bg = displayInfo->colormap ? displayInfo->colormap[dlByte->monitor.bclr] :
+        MEDM_RGB(187,187,187);
+
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        if(!pr || !pr->connected) {
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+            cairo_fill(cr);
+            return;
+        }
+        if(!pr->readAccess) {
+            cairo_set_source_rgb(cr, 0, 0, 0);
+            cairo_rectangle(cr, obj->x, obj->y, obj->width, obj->height);
+            cairo_fill(cr);
+            return;
+        }
+        if(dlByte->clrmod == ALARM) {
+            pr->monitorSeverityChanged = True;
+            fg = alarmColor(pr->severity);
+        }
+        iVal = (unsigned long)(long)(unsigned long)pr->value;
+    }
+
+    vertical = (dlByte->direction == DOWN || dlByte->direction == UP);
+    if(dlByte->ebit > dlByte->sbit) {
+        reverse = True;
+        nSeg = dlByte->ebit - dlByte->sbit + 1;
+    } else {
+        reverse = False;
+        nSeg = dlByte->sbit - dlByte->ebit + 1;
+    }
+    if(nSeg < 1) nSeg = 1;
+
+    width = (int)obj->width;
+    height = (int)obj->height;
+
+    /* Xc Byte is a child widget; draw with exact Xc local coordinates. */
+    cairo_save(cr);
+    cairo_translate(cr, obj->x, obj->y);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_clip(cr);
+
+    if((!vertical && (width <= nSeg + 1 || height <= 3)) ||
+       (vertical && (height <= nSeg + 1 || width <= 3))) {
+        byteFillRect(cr, 1, 1, width, height, black);
+        cairo_restore(cr);
+        return;
+    }
+
+    /* Xc Byte Resize sets face to (0,0,width,height). */
+    x1 = 1;
+    y1 = 1;
+    x2 = width - 1;
+    y2 = height - 1;
+
+    /* Fill the background exactly like XFillRectangle(x1,y1,width,height),
+       clipped to the widget window. */
+    byteFillRect(cr, x1, y1, width, height, bg);
+
+    if(vertical) {
+        i1 = 0;
+        delta = (double)(height - 1) / (double)nSeg;
+        for(i = 0; i < nSeg; i++) {
+            i2 = (int)((i + 1) * delta + 0.5);
+            if(i2 > height) i2 = height;
+            iBit = reverse ? dlByte->sbit + i : dlByte->sbit - i;
+            isSet = (iBit >= 0 && iBit < 32) ?
+                (int)((iVal >> iBit) & 1UL) : 0;
+            iDelta = i2 - i1 - 1;
+            if(isSet && iDelta > 0) {
+                byteFillRect(cr, x1, i1 + 1, width - 2, iDelta, fg);
+            }
+            if(i < nSeg - 1) {
+                byteFillRect(cr, x1, i2, x2 - x1 + 1, 1, black);
+            }
+            i1 = i2;
+        }
+    } else {
+        i1 = 0;
+        delta = (double)(width - 1) / (double)nSeg;
+        for(i = 0; i < nSeg; i++) {
+            i2 = (int)((i + 1) * delta + 0.5);
+            if(i2 > width) i2 = width;
+            iBit = reverse ? dlByte->sbit + i : dlByte->sbit - i;
+            isSet = (iBit >= 0 && iBit < 32) ?
+                (int)((iVal >> iBit) & 1UL) : 0;
+            iDelta = i2 - i1 - 1;
+            if(isSet && iDelta > 0) {
+                byteFillRect(cr, i1 + 1, y1, iDelta, height - 2, fg);
+            }
+            if(i < nSeg - 1) {
+                byteFillRect(cr, i2, y1, 1, y2 - y1 + 1, black);
+            }
+            i1 = i2;
+        }
+    }
+
+    /* Border: XDrawRectangle(0, 0, x2, y2) where x2=width-1,y2=height-1. */
+    byteFillRect(cr, 0, 0, x2 + 1, 1, black);
+    byteFillRect(cr, 0, y2, x2 + 1, 1, black);
+    byteFillRect(cr, 0, 0, 1, y2 + 1, black);
+    byteFillRect(cr, x2, 0, 1, y2 + 1, black);
+
+    cairo_restore(cr);
+}
+
+void executeDlByte(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlByte *dlByte;
+    MedmByte *pb;
+
+    if(!displayInfo || !dlElement) return;
+    dlByte = dlElement->structure.byte;
     if(dlElement->hidden) return;
 
-    if(!dlElement->widget) {
-	if(displayInfo->traversalMode == DL_EXECUTE) {
-	    if(dlElement->data) {
-		pb = (MedmByte *)dlElement->data;
-	    } else {
-		pb = (MedmByte *)malloc(sizeof(MedmByte));
-		dlElement->data = (void *)pb;
-		if(pb == NULL) {
-		    medmPrintf(1,"\nexecuteDlByte: Memory allocation error\n");
-		    return;
-		}
-	      /* Pre-initialize */
-		pb->updateTask = NULL;
-		pb->record = NULL;
-		pb->dlElement = dlElement;
-
-		pb->updateTask = updateTaskAddTask(displayInfo,
-		  &(dlByte->object),
-		  byteDraw,
-		  (XtPointer)pb);
-
-		if(pb->updateTask == NULL) {
-		    medmPrintf(1,"\nexecuteDlByte: Memory allocation error\n");
-		} else {
-		    updateTaskAddDestroyCb(pb->updateTask,byteDestroyCb);
-		    updateTaskAddNameCb(pb->updateTask,byteGetRecord);
-		}
-		pb->record = medmAllocateRecord(dlByte->monitor.rdbk,
-		  byteUpdateValueCb,
-		  NULL,
-		  (XtPointer) pb);
-		drawWhiteRectangle(pb->updateTask);
-	    }
-	}
-
-      /****** from the DlByte structure, we've got Byte's specifics */
-	n = 0;
-	XtSetArg(args[n],XtNx,(Position)dlByte->object.x); n++;
-	XtSetArg(args[n],XtNy,(Position)dlByte->object.y); n++;
-	XtSetArg(args[n],XtNwidth,(Dimension)dlByte->object.width); n++;
-	XtSetArg(args[n],XtNheight,(Dimension)dlByte->object.height); n++;
-	XtSetArg(args[n],XtNborderWidth, 0); n++;
-
-	XtSetArg(args[n],XcNdataType,XcLval); n++;
-
-      /****** note that this is orientation for the Byte */
-	if(dlByte->direction == RIGHT) {
-	    XtSetArg(args[n],XcNorient,XcHoriz); n++;
-	} else if(dlByte->direction == UP) {
-	  /* Override */
-	    medmPrintf(1,"\nexecuteDlByte: "
-	      "Direction=\"up\" is not supported for Byte, using \"down\".\n"
-	      "  Check that this is what you want.\n"
-	      "  \"Start Bit\" is at the top and \"End Bit\" is at the bottom.");
-	    dlByte->direction = DOWN;
-	    XtSetArg(args[n],XcNorient,XcVert); n++;
-	} else if(dlByte->direction == LEFT) {
-	  /* Override */
-	    medmPrintf(1,"\nexecuteDlByte: "
-	      "Direction=\"left\" is not supported for Byte, using \"right.\n\""
-	      "  Check that this is what you want.\n"
-	      "  \"Start Bit\" is at the left and \"End Bit\" is at the right.");
-	    dlByte->direction = RIGHT;
-	    XtSetArg(args[n],XcNorient,XcHoriz); n++;
-	} else if(dlByte->direction == DOWN) {
-	    XtSetArg(args[n],XcNorient,XcVert); n++;
-	}
-	XtSetArg(args[n],XcNsBit,dlByte->sbit); n++;
-	XtSetArg(args[n],XcNeBit,dlByte->ebit); n++;
-
-      /****** Set arguments with other colors, etc */
-	preferredHeight = dlByte->object.height/INDICATOR_FONT_DIVISOR;
-	bestSize = dmGetBestFontWithInfo(fontTable,MAX_FONTS,NULL,
-	  preferredHeight,0,&usedHeight,&usedCharWidth,FALSE);
-	XtSetArg(args[n],XtNfont,fontTable[bestSize]); n++;
-	XtSetArg(args[n],XcNbyteForeground,(Pixel)
-	  displayInfo->colormap[dlByte->monitor.clr]); n++;
-	XtSetArg(args[n],XcNbyteBackground,(Pixel)
-	  displayInfo->colormap[dlByte->monitor.bclr]); n++;
-	XtSetArg(args[n],XtNbackground,(Pixel)
-	  displayInfo->colormap[dlByte->monitor.bclr]); n++;
-	XtSetArg(args[n],XcNcontrolBackground,(Pixel)
-	  displayInfo->colormap[dlByte->monitor.bclr]); n++;
-
-      /****** Add the pointer to the ChannelAccessMonitorData structure as
-	      userData to widget */
-	XtSetArg(args[n],XcNuserData,(XtPointer)pb); n++;
-	localWidget = XtCreateWidget("byte",
-	  xcByteWidgetClass, displayInfo->drawingArea, args, n);
-	dlElement->widget = localWidget;
-
-      /****** Record the widget that this structure belongs to */
-	if(displayInfo->traversalMode == DL_EDIT) {
-	    addCommonHandlers(localWidget, displayInfo);
-	    XtManageChild(localWidget);
-	}
+    if(displayInfo->traversalMode == DL_EXECUTE) {
+        if(dlElement->data) {
+            pb = (MedmByte *)dlElement->data;
+            pb->displayInfo = displayInfo;
+        } else {
+            pb = (MedmByte *)calloc(1, sizeof(MedmByte));
+            if(!pb) return;
+            dlElement->data = (void *)pb;
+            pb->dlElement = dlElement;
+            pb->displayInfo = displayInfo;
+            pb->record = medmAllocateRecord(dlByte->monitor.rdbk,
+                byteUpdateValueCb, NULL, (XtPointer)pb);
+        }
+        dlElement->updateType = DYNAMIC_GRAPHIC;
     } else {
-	DlObject *po = &(dlElement->structure.byte->object);
-	XtVaSetValues(dlElement->widget,
-	  XmNx, (Position) po->x,
-	  XmNy, (Position) po->y,
-	  XmNwidth, (Dimension) po->width,
-	  XmNheight, (Dimension) po->height,
-	  NULL);
+        dlElement->updateType = STATIC_GRAPHIC;
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlByte(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element with a widget */
     hideWidgetElement(displayInfo, dlElement);
 }
 
-static void byteUpdateValueCb(XtPointer cd) {
-    MedmByte *pb = (MedmByte *) ((Record *) cd)->clientData;
-    updateTaskMarkUpdate(pb->updateTask);
-}
-
-static void byteDraw(XtPointer cd) {
-    MedmByte *pb = (MedmByte *) cd;
-    Record *pr = pb->record;
-    DlElement *dlElement = pb->dlElement;
-    Widget widget = dlElement->widget;
-    DlByte *dlByte = dlElement->structure.byte;
-    XcVType val;
-
-  /* Check if hidden */
-    if(dlElement->hidden) {
-	if(widget && XtIsManaged(widget)) {
-	    XtUnmanageChild(widget);
-	}
-	return;
-    }
-
-    if(pr && pr->connected) {
-	if(pr->readAccess) {
-	    if(widget) {
-		addCommonHandlers(widget, pb->updateTask->displayInfo);
-		XtManageChild(widget);
-	    } else {
-		return;
-	    }
-#if 0
-	    val.fval = (float)pr->value;
-#else
-	  /* KE: New way */
-	  /* Use the low order 32 bits as unsigned long.  The double
-             cast does nothing but is pedantically there to show what
-             we intend.  */
-	    val.lval = (long)(unsigned long)pr->value;
-#endif
-	    XcBYUpdateValue(widget,&val);
-	    switch (dlByte->clrmod) {
-	    case STATIC :
-	    case DISCRETE :
-		break;
-	    case ALARM :
-		pr->monitorSeverityChanged = True;
-		XcBYUpdateByteForeground(widget,alarmColor(pr->severity));
-		break;
-	    }
-	} else {
-	    if(widget && XtIsManaged(widget))
-	      XtUnmanageChild(widget);
-	    drawBlackRectangle(pb->updateTask);
-	}
-    } else {
-	if(widget && XtIsManaged(widget))
-	  XtUnmanageChild(widget);
-	drawWhiteRectangle(pb->updateTask);
-    }
-}
-
-static void byteDestroyCb(XtPointer cd) {
-    MedmByte *pb = (MedmByte *) cd;
-    if(pb) {
-	medmDestroyRecord(pb->record);
-	if(pb->dlElement) pb->dlElement->data = NULL;
-	free((char *)pb);
-    }
-}
-
-static void byteGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmByte *pb = (MedmByte *) cd;
-    *count = 1;
-    record[0] = pb->record;
-}
-
-DlElement *createDlByte(DlElement *p) {
+DlElement *createDlByte(DlElement *p)
+{
     DlByte *dlByte;
     DlElement *dlElement;
 
@@ -279,17 +255,15 @@ DlElement *createDlByte(DlElement *p) {
 	dlByte->sbit = 15;
 	dlByte->ebit = 0;
     }
-
-    if(!(dlElement = createDlElement(DL_Byte,
-      (XtPointer)      dlByte,
-      &byteDlDispatchTable))) {
+    if(!(dlElement = createDlElement(DL_Byte, (XtPointer)dlByte,
+      &byteDlDispatchTableGtk))) {
 	free(dlByte);
     }
-
     return(dlElement);
 }
 
-DlElement *parseByte( DisplayInfo *displayInfo) {
+DlElement *parseByte(DisplayInfo *displayInfo)
+{
     char token[MAX_TOKEN_LENGTH];
     TOKEN tokenType;
     int nestingLevel = 0;
@@ -302,30 +276,26 @@ DlElement *parseByte( DisplayInfo *displayInfo) {
     do {
 	switch( (tokenType=getToken(displayInfo,token)) ) {
 	case T_WORD:
-	    if(!strcmp(token,"object")) {
-		parseObject(displayInfo,&(dlByte->object));
-	    } else if(!strcmp(token,"monitor")) {
-		parseMonitor(displayInfo,&(dlByte->monitor));
-	    } else if(!strcmp(token,"clrmod")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
+	    if(!strcmp(token,"object"))
+	      parseObject(displayInfo,&(dlByte->object));
+	    else if(!strcmp(token,"monitor"))
+	      parseMonitor(displayInfo,&(dlByte->monitor));
+	    else if(!strcmp(token,"clrmod")) {
+		getToken(displayInfo,token); getToken(displayInfo,token);
 		if(!strcmp(token,"static"))       dlByte->clrmod = STATIC;
 		else if(!strcmp(token,"alarm"))   dlByte->clrmod = ALARM;
 		else if(!strcmp(token,"discrete"))dlByte->clrmod = DISCRETE;
 	    } else if(!strcmp(token,"direction")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
+		getToken(displayInfo,token); getToken(displayInfo,token);
 		if(!strcmp(token,"up")) dlByte->direction = UP;
 		else if(!strcmp(token,"right")) dlByte->direction = RIGHT;
 		else if(!strcmp(token,"down")) dlByte->direction = DOWN;
 		else if(!strcmp(token,"left")) dlByte->direction = LEFT;
 	    } else if(!strcmp(token,"sbit")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
+		getToken(displayInfo,token); getToken(displayInfo,token);
 		dlByte->sbit = atoi(token);
 	    } else if(!strcmp(token,"ebit")) {
-		getToken(displayInfo,token);
-		getToken(displayInfo,token);
+		getToken(displayInfo,token); getToken(displayInfo,token);
 		dlByte->ebit = atoi(token);
 	    }
 	    break;
@@ -337,23 +307,22 @@ DlElement *parseByte( DisplayInfo *displayInfo) {
 	case T_RIGHT_BRACE:
 	    nestingLevel--;
 	    break;
-	  default:
+	default:
 	    break;
 	}
     } while( (tokenType != T_RIGHT_BRACE) && (nestingLevel > 0)
       && (tokenType != T_EOF) );
-
     return dlElement;
 }
 
-void writeDlByte(FILE *stream, DlElement *dlElement, int level) {
+void writeDlByte(FILE *stream, DlElement *dlElement, int level)
+{
     int i;
     char indent[16];
     DlByte *dlByte = dlElement->structure.byte;
 
     for(i = 0;  i < level; i++) indent[i] = '\t';
     indent[i] = '\0';
-
     fprintf(stream,"\n%sbyte {",indent);
     writeDlObject(stream,&(dlByte->object),level+1);
     writeDlMonitor(stream,&(dlByte->monitor),level+1);
@@ -370,7 +339,8 @@ void writeDlByte(FILE *stream, DlElement *dlElement, int level) {
     fprintf(stream,"\n%s}",indent);
 }
 
-static void byteInheritValues(ResourceBundle *pRCB, DlElement *p) {
+static void byteInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlByte *dlByte = p->structure.byte;
     medmGetValues(pRCB,
       RDBK_RC,       &(dlByte->monitor.rdbk),
@@ -383,7 +353,8 @@ static void byteInheritValues(ResourceBundle *pRCB, DlElement *p) {
       -1);
 }
 
-static void byteGetValues(ResourceBundle *pRCB, DlElement *p) {
+static void byteGetValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlByte *dlByte = p->structure.byte;
     medmGetValues(pRCB,
       X_RC,          &(dlByte->object.x),
@@ -403,15 +374,31 @@ static void byteGetValues(ResourceBundle *pRCB, DlElement *p) {
 static void byteSetBackgroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlByte *dlByte = p->structure.byte;
-    medmGetValues(pRCB,
-      BCLR_RC,       &(dlByte->monitor.bclr),
-      -1);
+    medmGetValues(pRCB, BCLR_RC, &(dlByte->monitor.bclr), -1);
 }
 
 static void byteSetForegroundColor(ResourceBundle *pRCB, DlElement *p)
 {
     DlByte *dlByte = p->structure.byte;
-    medmGetValues(pRCB,
-      CLR_RC,        &(dlByte->monitor.clr),
-      -1);
+    medmGetValues(pRCB, CLR_RC, &(dlByte->monitor.clr), -1);
 }
+
+static DlDispatchTable byteDlDispatchTableGtk = {
+    createDlByte,
+    byteDestroy,
+    executeDlByte,
+    hideDlByte,
+    writeDlByte,
+    NULL,
+    byteGetValues,
+    byteInheritValues,
+    byteSetBackgroundColor,
+    byteSetForegroundColor,
+    genericMove,
+    genericScale,
+    genericOrient,
+    NULL,
+    byteCleanup,
+    byteDrawElement
+};
+

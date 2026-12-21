@@ -531,7 +531,7 @@ typedef enum
 
 #define ELEMENT_HAS_WIDGET(type) ((type >= DL_Display && type <= DL_StripChart))
 
-#define ELEMENT_IS_CONTROLLER(type) ((type >= DL_choiceButton && type <= DL_WheelSwitch))
+#define ELEMENT_IS_CONTROLLER(type) ((type >= DL_ChoiceButton && type <= DL_WheelSwitch))
 
 /* this macro defines those elements which occupy space/position and can
  *  be rendered.  Note: Composite is not strictly renderable because no
@@ -999,6 +999,8 @@ typedef struct
   int (*editVertex)(struct _DlElement *, int, int);
   /* Cleanup method (only exists for Composite and sets widgets to NULL) */
   void (*cleanup)(struct _DlElement *);
+  /* GTK4/Cairo rendering method */
+  void (*draw)(struct _DisplayInfo *, struct _DlElement *, cairo_t *);
 } DlDispatchTable;
 
 typedef enum

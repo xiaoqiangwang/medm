@@ -15,28 +15,26 @@
  *****************************************************************************
 */
 
-#define DEBUG_VISIBILITY 0
-
 #include "medm.h"
 
 typedef struct _MedmOval {
-    DlElement        *dlElement;     /* Must be first */
-    UpdateTask       *updateTask;    /* Must be second */
+    DlElement        *dlElement;
     Record           **records;
+    DisplayInfo      *displayInfo;
 } MedmOval;
 
-static void ovalDraw(XtPointer cd);
 static void ovalUpdateValueCb(XtPointer cd);
-static void ovalDestroyCb(XtPointer cd);
-static void ovalGetRecord(XtPointer, Record **, int *);
+static void ovalDestroy(DisplayInfo *displayInfo, DlElement *dlElement);
+static void ovalCleanup(DlElement *dlElement);
 static void ovalGetValues(ResourceBundle *pRCB, DlElement *p);
 static void ovalInheritValues(ResourceBundle *pRCB, DlElement *p);
 static void ovalSetForegroundColor(ResourceBundle *pRCB, DlElement *p);
-static void ovalGetValues(ResourceBundle *pRCB, DlElement *p);
+static void ovalDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                            cairo_t *cr);
 
 static DlDispatchTable ovalDlDispatchTable = {
     createDlOval,
-    NULL,
+    ovalDestroy,
     executeDlOval,
     hideDlOval,
     writeDlOval,
@@ -49,34 +47,67 @@ static DlDispatchTable ovalDlDispatchTable = {
     genericScale,
     genericOrient,
     NULL,
-    NULL};
+    ovalCleanup,
+    ovalDrawElement
+};
 
-static void drawOval(MedmOval *po) {
-    unsigned int lineWidth;
-    DisplayInfo *displayInfo = po->updateTask->displayInfo;
-    Widget widget = po->updateTask->displayInfo->drawingArea;
-    Display *display = XtDisplay(widget);
-    DlOval *dlOval = po->dlElement->structure.oval;
+static void ovalUpdateValueCb(XtPointer cd)
+{
+    Record *pR = (Record *)cd;
+    MedmOval *po = (MedmOval *)pR->clientData;
+    if(po && po->displayInfo) medmRequestRedraw(po->displayInfo);
+}
 
-    lineWidth = (dlOval->attr.width+1)/2;
+static void drawOvalShape(cairo_t *cr, DlOval *dlOval, Pixel color)
+{
+    double lineWidth;
+    double cx, cy, rx, ry;
+
+    medmSetSourcePixel(cr, color);
     if(dlOval->attr.fill == F_SOLID) {
-	XFillArc(display,displayInfo->updatePixmap,displayInfo->gc,
-	  dlOval->object.x,dlOval->object.y,
-	  dlOval->object.width,dlOval->object.height,0,360*64);
+        cx = dlOval->object.x + dlOval->object.width / 2.0;
+        cy = dlOval->object.y + dlOval->object.height / 2.0;
+        rx = dlOval->object.width / 2.0;
+        ry = dlOval->object.height / 2.0;
+        if(rx <= 0 || ry <= 0) return;
+        cairo_save(cr);
+        cairo_translate(cr, cx, cy);
+        cairo_scale(cr, rx, ry);
+        cairo_arc(cr, 0, 0, 1.0, 0, 2 * M_PI);
+        cairo_restore(cr);
+        cairo_fill(cr);
     } else if(dlOval->attr.fill == F_OUTLINE) {
-	XDrawArc(display,displayInfo->updatePixmap,displayInfo->gc,
-	  dlOval->object.x + lineWidth,
-	  dlOval->object.y + lineWidth,
-	  dlOval->object.width - 2*lineWidth,
-	  dlOval->object.height - 2*lineWidth,0,360*64);
+        lineWidth = (dlOval->attr.width + 1) / 2;
+        rx = (dlOval->object.width - 2 * lineWidth) / 2.0;
+        ry = (dlOval->object.height - 2 * lineWidth) / 2.0;
+        if(rx <= 0 || ry <= 0) return;
+        cx = dlOval->object.x + lineWidth + rx;
+        cy = dlOval->object.y + lineWidth + ry;
+        cairo_save(cr);
+        cairo_translate(cr, cx, cy);
+        cairo_scale(cr, rx, ry);
+        cairo_arc(cr, 0, 0, 1.0, 0, 2 * M_PI);
+        cairo_restore(cr);
+        cairo_set_line_width(cr,
+            dlOval->attr.width > 0 ? dlOval->attr.width : 1);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        if(dlOval->attr.style == DASH) {
+            double dashes[2] = {4.0, 4.0};
+            cairo_set_dash(cr, dashes, 2, 0);
+        } else {
+            cairo_set_dash(cr, NULL, 0, 0);
+        }
+        cairo_stroke(cr);
     }
 }
 
 void executeDlOval(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-    DlOval *dlOval = dlElement->structure.oval;
+    DlOval *dlOval;
 
-  /* Don't do anyting if the element is hidden */
+    if(!displayInfo || !dlElement) return;
+    dlOval = dlElement->structure.oval;
     if(dlElement->hidden) return;
 
     if(displayInfo->traversalMode == DL_EXECUTE &&
@@ -85,30 +116,17 @@ void executeDlOval(DisplayInfo *displayInfo, DlElement *dlElement)
 
 	if(dlElement->data) {
 	    po = (MedmOval *)dlElement->data;
+            po->displayInfo = displayInfo;
 	} else {
-	    po = (MedmOval *)malloc(sizeof(MedmOval));
-	    dlElement->updateType = DYNAMIC_GRAPHIC;
-	    dlElement->data = (void *)po;
+	    po = (MedmOval *)calloc(1, sizeof(MedmOval));
 	    if(po == NULL) {
 		medmPrintf(1,"\nexecuteDlOval: Memory allocation error\n");
 		return;
 	    }
-	  /* Pre-initialize */
-	    po->updateTask = NULL;
-	    po->records = NULL;
+	    dlElement->data = (void *)po;
+	    dlElement->updateType = DYNAMIC_GRAPHIC;
+	    po->displayInfo = displayInfo;
 	    po->dlElement = dlElement;
-
-	    po->updateTask = updateTaskAddTask(displayInfo,
-	      &(dlOval->object),
-	      ovalDraw,
-	      (XtPointer)po);
-
-	    if(po->updateTask == NULL) {
-		medmPrintf(1,"\nexecuteDlOval: Memory allocation error\n");
-	    } else {
-		updateTaskAddDestroyCb(po->updateTask,ovalDestroyCb);
-		updateTaskAddNameCb(po->updateTask,ovalGetRecord);
-	    }
 	    if(!isStaticDynamic(&dlOval->dynAttr, True)) {
 		po->records = medmAllocateDynamicRecords(&dlOval->dynAttr,
 		  ovalUpdateValueCb, NULL, (XtPointer)po);
@@ -117,131 +135,96 @@ void executeDlOval(DisplayInfo *displayInfo, DlElement *dlElement)
 	    }
 	}
     } else {
-      /* Static */
-	Drawable drawable=updateInProgress?
-	  displayInfo->updatePixmap:displayInfo->drawingAreaPixmap;
-
 	dlElement->updateType = STATIC_GRAPHIC;
-	executeDlBasicAttribute(displayInfo,&(dlOval->attr));
-	if(dlOval->attr.fill == F_SOLID) {
-	    XFillArc(display,drawable,displayInfo->gc,
-	      dlOval->object.x,dlOval->object.y,
-	      dlOval->object.width,dlOval->object.height,0,360*64);
-	} else if(dlOval->attr.fill == F_OUTLINE) {
-	    unsigned int lineWidth = (dlOval->attr.width+1)/2;
-
-	    XDrawArc(display,drawable,displayInfo->gc,
-	      dlOval->object.x + lineWidth,
-	      dlOval->object.y + lineWidth,
-	      dlOval->object.width - 2*lineWidth,
-	      dlOval->object.height - 2*lineWidth,0,360*64);
-	}
     }
+    medmRequestRedraw(displayInfo);
 }
 
 void hideDlOval(DisplayInfo *displayInfo, DlElement *dlElement)
 {
-  /* Use generic hide for an element drawn on the display drawingArea */
     hideDrawnElement(displayInfo, dlElement);
 }
 
-static void ovalUpdateValueCb(XtPointer cd) {
-    MedmOval *po = (MedmOval *) ((Record *) cd)->clientData;
-#if DEBUG_VISIBILITY
-    print("ovalUpdateValueCb: \n");
-#endif
-    updateTaskMarkUpdate(po->updateTask);
-}
+static void ovalDrawElement(DisplayInfo *displayInfo, DlElement *dlElement,
+                            cairo_t *cr)
+{
+    DlOval *dlOval;
+    MedmOval *po;
+    Record *pRec;
+    Pixel color;
 
-static void ovalDraw(XtPointer cd) {
-    MedmOval *po = (MedmOval *)cd;
-    Record *pR = po->records?po->records[0]:NULL;
-    DisplayInfo *displayInfo = po->updateTask->displayInfo;
-    XGCValues gcValues;
-    unsigned long gcValueMask;
-    Display *display = XtDisplay(po->updateTask->displayInfo->drawingArea);
-    DlOval *dlOval = po->dlElement->structure.oval;
+    if(!displayInfo || !dlElement || !cr || dlElement->hidden) return;
+    dlOval = dlElement->structure.oval;
+    po = (MedmOval *)dlElement->data;
 
-#if DEBUG_VISIBILITY
-    print("ovalDraw: \n");
-#endif
-    if(isConnected(po->records)) {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	switch (dlOval->dynAttr.clr) {
-	case STATIC :
-	case DISCRETE:
-	    gcValues.foreground = displayInfo->colormap[dlOval->attr.clr];
-	    break;
-	case ALARM :
-	    gcValues.foreground = alarmColor(pR->severity);
-	    break;
-	default :
-	    gcValues.foreground = displayInfo->colormap[dlOval->attr.clr];
-	    medmPrintf(1,"\novalDraw: Unknown attribute\n");
-	    break;
-	}
-	gcValues.line_width = dlOval->attr.width;
-	gcValues.line_style = ((dlOval->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-
-      /* Draw depending on visibility */
-	if(calcVisibility(&dlOval->dynAttr, po->records))
-	  drawOval(po);
-	if(!pR->readAccess) {
-	    drawBlackRectangle(po->updateTask);
-	}
-    } else if(isStaticDynamic(&dlOval->dynAttr, True)) {
-      /* clr and vis are both static */
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = displayInfo->colormap[dlOval->attr.clr];
-	gcValues.line_width = dlOval->attr.width;
-	gcValues.line_style = ((dlOval->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawOval(po);
-    } else {
-	gcValueMask = GCForeground|GCLineWidth|GCLineStyle;
-	gcValues.foreground = WhitePixel(display,DefaultScreen(display));
-	gcValues.line_width = dlOval->attr.width;
-	gcValues.line_style = ((dlOval->attr.style == SOLID) ?
-	  LineSolid : LineOnOffDash);
-	XChangeGC(display,displayInfo->gc,gcValueMask,&gcValues);
-	drawOval(po);
+    if(po && po->records) {
+        pRec = po->records[0];
+        if(isConnected(po->records)) {
+            switch(dlOval->dynAttr.clr) {
+            case ALARM:
+                color = pRec ? alarmColor(pRec->severity) : MEDM_RGB(255,0,0);
+                break;
+            case STATIC:
+            case DISCRETE:
+            default:
+                color = displayInfo->colormap ?
+                    displayInfo->colormap[dlOval->attr.clr] : MEDM_RGB(0,0,0);
+                break;
+            }
+            if(calcVisibility(&dlOval->dynAttr, po->records)) {
+                drawOvalShape(cr, dlOval, color);
+            }
+            if(pRec && !pRec->readAccess) {
+                cairo_set_source_rgb(cr, 0, 0, 0);
+                cairo_rectangle(cr,
+                    dlOval->object.x, dlOval->object.y,
+                    dlOval->object.width, dlOval->object.height);
+                cairo_fill(cr);
+            }
+        } else if(isStaticDynamic(&dlOval->dynAttr, True)) {
+            color = displayInfo->colormap ?
+                displayInfo->colormap[dlOval->attr.clr] : MEDM_RGB(0,0,0);
+            drawOvalShape(cr, dlOval, color);
+        } else {
+            drawOvalShape(cr, dlOval, MEDM_RGB(255,255,255));
+        }
+        return;
     }
+
+    color = displayInfo->colormap ?
+        displayInfo->colormap[dlOval->attr.clr] : MEDM_RGB(0,0,0);
+    drawOvalShape(cr, dlOval, color);
 }
 
-static void ovalDestroyCb(XtPointer cd) {
-    MedmOval *po = (MedmOval *)cd;
+static void ovalCleanup(DlElement *dlElement)
+{
+    MedmOval *po;
 
+    if(!dlElement) return;
+    po = (MedmOval *)dlElement->data;
     if(po) {
-	Record **records = po->records;
-
-	if(records) {
+	if(po->records) {
 	    int i;
-	    for(i=0; i < MAX_CALC_RECORDS; i++) {
-		if(records[i]) medmDestroyRecord(records[i]);
+	    for(i = 0; i < MAX_CALC_RECORDS; i++) {
+		if(po->records[i]) medmDestroyRecord(po->records[i]);
 	    }
-	    free((char *)records);
+	    free((char *)po->records);
 	}
-	if(po->dlElement) po->dlElement->data = NULL;
+	dlElement->data = NULL;
 	free((char *)po);
     }
-    return;
+    dlElement->widget = NULL;
 }
 
-static void ovalGetRecord(XtPointer cd, Record **record, int *count) {
-    MedmOval *po = (MedmOval *)cd;
-    int i;
+static void ovalDestroy(DisplayInfo *displayInfo, DlElement *dlElement)
+{
+    DlOval *dlOval;
 
-    *count = 0;
-    if(po && po->records) {
-	for(i=0; i < MAX_CALC_RECORDS; i++) {
-	    if(po->records[i]) {
-		record[(*count)++] = po->records[i];
-	    }
-	}
-    }
+    if(!dlElement) return;
+    dlOval = dlElement->structure.oval;
+    ovalCleanup(dlElement);
+    free((char *)dlOval);
+    destroyDlElement(displayInfo, dlElement);
 }
 
 DlElement *createDlOval(DlElement *p)
@@ -303,13 +286,9 @@ DlElement *parseOval(DisplayInfo *displayInfo)
       && (tokenType != T_EOF) );
 
     return dlElement;
-
 }
 
-void writeDlOval(
-  FILE *stream,
-  DlElement *dlElement,
-  int level)
+void writeDlOval(FILE *stream, DlElement *dlElement, int level)
 {
     char indent[16];
     DlOval *dlOval = dlElement->structure.oval;
@@ -336,7 +315,8 @@ void writeDlOval(
 #endif
 }
 
-static void ovalInheritValues(ResourceBundle *pRCB, DlElement *p) {
+static void ovalInheritValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlOval *dlOval = p->structure.oval;
     medmGetValues(pRCB,
       CLR_RC,        &(dlOval->attr.clr),
@@ -353,7 +333,8 @@ static void ovalInheritValues(ResourceBundle *pRCB, DlElement *p) {
       -1);
 }
 
-static void ovalGetValues(ResourceBundle *pRCB, DlElement *p) {
+static void ovalGetValues(ResourceBundle *pRCB, DlElement *p)
+{
     DlOval *dlOval = p->structure.oval;
     medmGetValues(pRCB,
       X_RC,          &(dlOval->object.x),
