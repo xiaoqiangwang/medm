@@ -27,14 +27,18 @@ GTK4_PKGS = gtk4
 ifeq ($(shell pkg-config --exists gtk4-x11 2>/dev/null && echo yes),yes)
   GTK4_PKGS = gtk4-x11
   USR_CFLAGS += -DMEDM_HAVE_GTK4_X11
+  USR_CXXFLAGS += -DMEDM_HAVE_GTK4_X11
 endif
-USR_CFLAGS += $(shell pkg-config --cflags $(GTK4_PKGS) 2>/dev/null)
+GTK4_CFLAGS = $(shell pkg-config --cflags $(GTK4_PKGS) 2>/dev/null)
+USR_CFLAGS += $(GTK4_CFLAGS)
+USR_CXXFLAGS += $(GTK4_CFLAGS)
 USR_LDFLAGS += $(shell pkg-config --libs-only-L $(GTK4_PKGS) 2>/dev/null) \
                $(shell pkg-config --libs-only-other $(GTK4_PKGS) 2>/dev/null)
 GTK4_SYS_LIBS = $(patsubst -l%,%,$(shell pkg-config --libs-only-l $(GTK4_PKGS) 2>/dev/null))
 
 # Plotting backend
 USR_CFLAGS += -DSCIPLOT
+USR_CXXFLAGS += -DSCIPLOT
 
 PROD_HOST = medm
 
@@ -45,11 +49,49 @@ endif
 
 PROD_LIBS =
 
-# EPICS Channel Access
+# pvxs on this host was built against MacPorts libevent.  The EPICS pvxs
+# module normally injects -L/opt/local/lib ahead of pkg-config's GTK4 library
+# directory so that event_core/event_pthreads can be linked explicitly.  That
+# search path can make -lgtk-4 resolve to MacPorts' GTK instead of the GTK
+# selected by pkg-config (e.g. the native GStreamer GTK4).  libpvxs records
+# its libevent dependencies itself, so suppress the explicit event link
+# entries and keep the GTK4 pkg-config library path authoritative.
+LIBEVENT_PREFIX :=
+LIBEVENT_BUNDLE_LIBS :=
+LIBEVENT_SYS_LIBS :=
+INCLUDES := $(filter-out -I/opt/local/include,$(INCLUDES))
+
+# Both CA and PVA/pvxs backends are always linked into medm.  The backend
+# used at runtime is selected with the medm command-line option
+# -pvBackend ca|pva.  The build-time default can be changed with
+# MEDM_DEFAULT_PV_BACKEND=PVA.
+MEDM_DEFAULT_PV_BACKEND ?= CA
+ifeq ($(MEDM_DEFAULT_PV_BACKEND),PVA)
+  USR_CFLAGS += -DMEDM_DEFAULT_PV_BACKEND_PVA
+  USR_CXXFLAGS += -DMEDM_DEFAULT_PV_BACKEND_PVA
+endif
+
 ca_DIR = $(EPICS_BASE_LIB)
+pvxs_DIR = $(EPICS_BASE_LIB)
 Com_DIR = $(EPICS_BASE_LIB)
-PROD_LIBS += ca Com
+PROD_LIBS += ca pvxs Com
+SRCS += medmPV.c
 SRCS += medmCA.c
+SRCS += medmPVA.cpp
+
+# Force a rebuild/relink when the default backend selection changes, without
+# requiring a clean build.  The stamp lives in the architecture build dir and
+# is a prerequisite of medmPV.o (which contains the compiled-in default) and
+# of the executable.
+ifneq ($(filter O.%,$(notdir $(CURDIR))),)
+MEDM_BACKEND_STAMP = .medm_pv_backend
+_prev_medm_backend := $(strip $(shell cat $(MEDM_BACKEND_STAMP) 2>/dev/null))
+ifneq ($(_prev_medm_backend),$(MEDM_DEFAULT_PV_BACKEND))
+_medm_backend_change := $(shell printf '%s\n' '$(MEDM_DEFAULT_PV_BACKEND)' > $(MEDM_BACKEND_STAMP))
+endif
+PROD_DEPLIBS += $(MEDM_BACKEND_STAMP)
+medmPV$(OBJ): $(MEDM_BACKEND_STAMP)
+endif
 
 USR_SYS_LIBS_DEFAULT = $(GTK4_SYS_LIBS) m
 USR_SYS_LIBS_Linux = $(GTK4_SYS_LIBS) m

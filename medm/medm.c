@@ -169,6 +169,16 @@ request_t *parseCommandLine(int argc, char *argv[])
     } else if(!strcmp(argv[i], "-noMsg")) {
       medmRaiseMessageWindow = 0;
       argsUsed = i;
+    } else if(!strcmp(argv[i], "-pvBackend")) {
+      char *tmp;
+      argsUsed = i;
+      tmp = (((i + 1) < argc) ? argv[++i] : NULL);
+      if(tmp) argsUsed = i;
+      if(!tmp || !medmPVSelectBackend(tmp)) {
+        medmPrintf(1, "\nInvalid PV backend: %s\n",
+                   tmp ? tmp : "(missing)");
+        request->opMode = HELP;
+      }
     } else if(argv[i][0] == '-') {
       medmPrintf(1, "\nInvalid option: %s\n", argv[i]);
       request->opMode = HELP;
@@ -547,12 +557,6 @@ int main(int argc, char *argv[])
     return 0;
   }
 
-  status = ca_task_initialize();
-  if(status != ECA_NORMAL) {
-    medmPostMsg(1, "main: ca_task_initialize failed: %s\n",
-                ca_message(status));
-  }
-
   medmRequest = parseCommandLine(argc, argv);
 
   if(medmRequest->macroString != NULL && medmRequest->opMode != EXECUTE) {
@@ -572,6 +576,7 @@ int main(int argc, char *argv[])
           "  [-cmap]\n"
           "  [-bigMousePointer]\n"
           "  [-noMsg]\n"
+          "  [-pvBackend ca|pva]\n"
           "  [-displayFont font-spec]\n"
           "  [-macro \"xxx=aaa,yyy=bbb, ...\"]\n"
           "  [-dg [xpos[xypos]][+xoffset[+yoffset]]\n"
@@ -581,6 +586,12 @@ int main(int argc, char *argv[])
   } else if(medmRequest->opMode == VERSION) {
     print("\n%s\n", MEDM_VERSION_STRING);
     return 0;
+  }
+
+  status = medmPVPreInitialize();
+  if(status != 0) {
+    medmPostMsg(1, "main: PV backend initialization failed: %s\n",
+                medmPVMessage(status));
   }
 
   if(medmRequest->displayName) {
@@ -647,7 +658,7 @@ int main(int argc, char *argv[])
   medmGtkRun();
 
   destroyMedmWidget();
-  medmCATerminate();
+  medmPVTerminate();
   requestDestroy(medmRequest);
   UNREFERENCED(versionString);
   return 0;

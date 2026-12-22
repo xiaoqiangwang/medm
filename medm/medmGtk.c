@@ -1692,7 +1692,7 @@ static void medmCanvasMenuActivate(GSimpleAction *action, GVariant *parameter,
         medmMainWindowPresent();
         break;
     case MEDM_MENU_RETRY_CONNECTIONS:
-        retryConnections();
+        medmPVRetryConnections();
         medmRequestRedraw(di);
         break;
     case MEDM_MENU_PRINT:

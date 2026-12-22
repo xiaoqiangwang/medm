@@ -36,6 +36,8 @@
 
 #include "envDefs.h" /* Must be before medm.h for WIN32 */
 #include "medm.h"
+#include "medmCA.h"
+#include "medmPVBackend.h"
 #include <time.h>
 
 typedef struct
@@ -75,7 +77,7 @@ static void pvInfoScheduleWrite(void);
 static gboolean pvInfoWriteInfoIdle(gpointer cd);
 static gboolean pvInfoTimeoutCb(gpointer cd);
 static int medmCollectPvRecords(DlElement *el, Record **out, int maxOut);
-int medmCollectElementPvRecords(DlElement *el, Record **out, int maxOut)
+int medmCACollectElementPvRecords(DlElement *el, Record **out, int maxOut)
 {
     return medmCollectPvRecords(el, out, maxOut);
 }
@@ -119,7 +121,7 @@ typedef struct _CATask
 
 static CATask caTask;
 
-void caTaskGetInfo(int *channelCount, int *channelConnected, int *caEventCount)
+void medmCATaskGetInfo(int *channelCount, int *channelConnected, int *caEventCount)
 {
   *channelCount = caTask.channelCount;
   *channelConnected = caTask.channelConnected;
@@ -190,14 +192,14 @@ static Channel *getChannelFromRecord(Record *pRecord)
 
   if (!pRecord)
     return (Channel *)0;
-  pCh = &((caTask.pages[pRecord->caId / CA_PAGE_SIZE])
-          [pRecord->caId % CA_PAGE_SIZE]);
+  pCh = &((caTask.pages[pRecord->pvId / CA_PAGE_SIZE])
+          [pRecord->pvId % CA_PAGE_SIZE]);
   return pCh;
 }
 
 /* Find an unconnected PV and attempt to connect to it.  That should
  * restart the searches for all other unresolved PVs. */
-void retryConnections(void)
+void medmCARetryConnections(void)
 {
   int i, j;
   const char *pvname = NULL;
@@ -336,6 +338,25 @@ static void medmCAExceptionHandlerCb(struct exception_handler_args args)
               args.pFile ? args.lineNo : 0);
 }
 
+int medmCAPreInitialize(void)
+{
+  /* Original MEDM calls ca_task_initialize() from main() before parsing
+     the command line.  Keep that ordering for the CA backend. */
+  int status = ca_task_initialize();
+  return (status == ECA_NORMAL) ? 0 : status;
+}
+
+const char *medmCAMessage(int status)
+{
+  const char *message = ca_message(status);
+  return message ? message : "Unknown Channel Access error";
+}
+
+void medmCAPoll(double timeout)
+{
+  ca_pend_event(timeout);
+}
+
 int medmCAInitialize()
 {
   int status;
@@ -353,7 +374,7 @@ int medmCAInitialize()
 
   /* Periodic poll to service CA timers/searches */
   g_timeout_add(100, medmCAPollCb, NULL);
-  return status;
+  return (status == ECA_NORMAL) ? 0 : status;
 }
 
 void medmCATerminate()
@@ -1200,8 +1221,8 @@ static void caDelete(Record *pr)
 
   if (!pr)
     return;
-  pCh = &((caTask.pages[pr->caId / CA_PAGE_SIZE])
-          [pr->caId % CA_PAGE_SIZE]);
+  pCh = &((caTask.pages[pr->pvId / CA_PAGE_SIZE])
+          [pr->pvId % CA_PAGE_SIZE]);
   if (ca_state(pCh->chid) == cs_conn)
     caTask.channelConnected--;
 #if 0
@@ -1269,7 +1290,7 @@ static Record nullRecord = {-1, -1, -1, -1, 0.0, 0.0, 0.0, -1, NO_ALARM, NO_ALAR
                             False,
                             False};
 
-Record *medmAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPointer),
+Record *medmCAAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPointer),
                                         void (*updateGraphicalInfoCb)(XtPointer), XtPointer clientData)
 {
   Record *pR;
@@ -1285,7 +1306,7 @@ Record *medmAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPoin
     {
       *pR = nullRecord;
       pR->currentCount = -2;
-      pR->caId = caAdd(name, pR);
+      pR->pvId = caAdd(name, pR);
       pR->updateValueCb = updateValueCb;
       pR->updateGraphicalInfoCb = updateGraphicalInfoCb;
       pR->clientData = clientData;
@@ -1293,7 +1314,7 @@ Record *medmAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPoin
   return pR;
 }
 
-Record *medmAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
+Record *medmCAAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
                            void (*updateGraphicalInfoCb)(XtPointer), XtPointer clientData)
 {
   Record *pR;
@@ -1308,7 +1329,7 @@ Record *medmAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
   if (pR)
     {
       *pR = nullRecord;
-      pR->caId = caAdd(name, pR);
+      pR->pvId = caAdd(name, pR);
       pR->updateValueCb = updateValueCb;
       pR->updateGraphicalInfoCb = updateGraphicalInfoCb;
       pR->clientData = clientData;
@@ -1316,7 +1337,7 @@ Record *medmAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
   return pR;
 }
 
-Record **medmAllocateDynamicRecords(DlDynamicAttribute *attr,
+Record **medmCAAllocateDynamicRecords(DlDynamicAttribute *attr,
                                     void (*updateValueCb)(XtPointer), void (*updateGraphicalInfoCb)(XtPointer),
                                     XtPointer clientData)
 {
@@ -1326,7 +1347,7 @@ Record **medmAllocateDynamicRecords(DlDynamicAttribute *attr,
   records = (Record **)malloc(MAX_CALC_RECORDS * sizeof(Record *));
   if (!records)
     return records;
-  /* KE: Could put an error message here and also in medmAllocateRecord */
+  /* KE: Could put an error message here and also in medmCAAllocateRecord */
 
   for (i = 0; i < MAX_CALC_RECORDS; i++)
     {
@@ -1334,7 +1355,7 @@ Record **medmAllocateDynamicRecords(DlDynamicAttribute *attr,
       if (*attr->chan[i])
         {
           /* Use graphicalInfoCb only for record[0] */
-          records[i] = medmAllocateRecord(attr->chan[i], updateValueCb,
+          records[i] = medmCAAllocateRecord(attr->chan[i], updateValueCb,
                                           i ? NULL : updateGraphicalInfoCb, clientData);
         }
       else
@@ -1345,7 +1366,7 @@ Record **medmAllocateDynamicRecords(DlDynamicAttribute *attr,
   return records;
 }
 
-void medmDestroyRecord(Record *pr)
+void medmCADestroyRecord(Record *pr)
 {
   if (pr)
     {
@@ -1356,78 +1377,78 @@ void medmDestroyRecord(Record *pr)
     }
 }
 
-void medmSendDouble(Record *pr, double data)
+void medmCASendDouble(Record *pr, double data)
 {
   int status;
 
-  Channel *pCh = &((caTask.pages[pr->caId / CA_PAGE_SIZE])
-                   [pr->caId % CA_PAGE_SIZE]);
+  Channel *pCh = &((caTask.pages[pr->pvId / CA_PAGE_SIZE])
+                   [pr->pvId % CA_PAGE_SIZE]);
   status = ca_put(DBR_DOUBLE, pCh->chid, &data);
 #if DEBUG_SLIDER
   if (data > 150.0 || data < -150.0)
     {
-      print("medmSendDouble: %g\n", data);
+      print("medmCASendDouble: %g\n", data);
     }
 #endif
   if (status != ECA_NORMAL)
     {
-      medmPostMsg(1, "medmSendDouble: ca_put failed: %s\n",
+      medmPostMsg(1, "medmCASendDouble: ca_put failed: %s\n",
                   ca_message(status));
     }
   ca_flush_io();
 }
 
-void medmSendLong(Record *pr, long data)
+void medmCASendLong(Record *pr, long data)
 {
   int status;
 
-  Channel *pCh = &((caTask.pages[pr->caId / CA_PAGE_SIZE])
-                   [pr->caId % CA_PAGE_SIZE]);
+  Channel *pCh = &((caTask.pages[pr->pvId / CA_PAGE_SIZE])
+                   [pr->pvId % CA_PAGE_SIZE]);
   status = ca_put(DBR_LONG, pCh->chid, &data);
   if (status != ECA_NORMAL)
     {
-      medmPostMsg(1, "medmSendLong: ca_put failed: %s\n",
+      medmPostMsg(1, "medmCASendLong: ca_put failed: %s\n",
                   ca_message(status));
     }
   ca_flush_io();
 }
 
-void medmSendCharacterArray(Record *pr, char *data, unsigned long size)
+void medmCASendCharacterArray(Record *pr, char *data, unsigned long size)
 {
   int status;
 
-  Channel *pCh = &((caTask.pages[pr->caId / CA_PAGE_SIZE])
-                   [pr->caId % CA_PAGE_SIZE]);
+  Channel *pCh = &((caTask.pages[pr->pvId / CA_PAGE_SIZE])
+                   [pr->pvId % CA_PAGE_SIZE]);
   status = ca_array_put(DBR_CHAR, size, pCh->chid, data);
   if (status != ECA_NORMAL)
     {
-      medmPostMsg(1, "medmSendCharacterArray: ca_put failed: %s\n",
+      medmPostMsg(1, "medmCASendCharacterArray: ca_put failed: %s\n",
                   ca_message(status));
     }
   ca_flush_io();
 }
 
-void medmSendString(Record *pr, char *data)
+void medmCASendString(Record *pr, char *data)
 {
   int status;
 
-  Channel *pCh = &((caTask.pages[pr->caId / CA_PAGE_SIZE])
-                   [pr->caId % CA_PAGE_SIZE]);
+  Channel *pCh = &((caTask.pages[pr->pvId / CA_PAGE_SIZE])
+                   [pr->pvId % CA_PAGE_SIZE]);
   status = ca_put(DBR_STRING, pCh->chid, data);
   if (status != ECA_NORMAL)
     {
-      medmPostMsg(1, "medmSendString: ca_put failed: %s\n",
+      medmPostMsg(1, "medmCASendString: ca_put failed: %s\n",
                   ca_message(status));
     }
   ca_flush_io();
 }
 
-void medmRecordAddUpdateValueCb(Record *pr, void (*updateValueCb)(XtPointer))
+void medmCARecordAddUpdateValueCb(Record *pr, void (*updateValueCb)(XtPointer))
 {
   pr->updateValueCb = updateValueCb;
 }
 
-void medmRecordAddGraphicalInfoCb(Record *pr,
+void medmCARecordAddGraphicalInfoCb(Record *pr,
                                   void (*updateGraphicalInfoCb)(XtPointer))
 {
   pr->updateGraphicalInfoCb = updateGraphicalInfoCb;
@@ -1436,7 +1457,7 @@ void medmRecordAddGraphicalInfoCb(Record *pr,
 /* Control-system dependent PV Info routines */
 
 #if 0
-void popupPvInfo(DisplayInfo *displayInfo)
+void medmCAPopupPvInfo(DisplayInfo *displayInfo)
 {
   DlElement *pE;
   Record **records;
@@ -1455,7 +1476,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
   /* Check if another call is in progress */
   if (pvInfo)
     {
-      medmPostMsg(1, "popupPvInfo: "
+      medmPostMsg(1, "medmCAPopupPvInfo: "
                   "Another PV Info request is already in progress\n"
                   "  It is probably having problems\n"
                   "  Wait for it to finish\n");
@@ -1476,7 +1497,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
   pvInfo = (PvInfo *)calloc(nPvInfoPvs, sizeof(PvInfo));
   if (!pvInfo)
     {
-      medmPostMsg(1, "popupPvInfo: Memory allocation error\n");
+      medmPostMsg(1, "medmCAPopupPvInfo: Memory allocation error\n");
       if (records)
         free(records);
       if (pvInfoS && XtIsManaged(pvInfoS))
@@ -1539,7 +1560,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
         }
       else
         {
-          medmPostMsg(1, "popupPvInfo: DESC: ca_search for %s: %s\n",
+          medmPostMsg(1, "medmCAPopupPvInfo: DESC: ca_search for %s: %s\n",
                       descName, ca_message(status));
         }
     }
@@ -1552,7 +1573,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
   status = ca_pend_io(CA_PEND_IO_TIME);
   if (status != ECA_NORMAL)
     {
-      medmPostMsg(1, "popupPvInfo: Waited %g seconds.  "
+      medmPostMsg(1, "medmCAPopupPvInfo: Waited %g seconds.  "
                   "Did not find the DESC information (%s).\n",
                   CA_PEND_IO_TIME, descName);
     }
@@ -1602,7 +1623,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
         }
       else
         {
-          medmPostMsg(1, "popupPvInfo: STAMP: ca_get_callback for %s: %s\n",
+          medmPostMsg(1, "medmCAPopupPvInfo: STAMP: ca_get_callback for %s: %s\n",
                       ca_name(chId), ca_message(status));
         }
 
@@ -1616,7 +1637,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
         }
       else
         {
-          medmPostMsg(1, "popupPvInfo: RTYP: ca_get_callback for %s: %s\n",
+          medmPostMsg(1, "medmCAPopupPvInfo: RTYP: ca_get_callback for %s: %s\n",
                       ca_name(chId), ca_message(status));
         }
 #endif
@@ -1644,7 +1665,7 @@ void popupPvInfo(DisplayInfo *displayInfo)
     }
 
 #if DEBUG_PVINFO
-  print("popupPvInfo: nPvInfoCbs=%d timeout=%ld\n",
+  print("medmCAPopupPvInfo: nPvInfoCbs=%d timeout=%ld\n",
         nPvInfoCbs, nPvInfoCbs ? pvInfoTime : 0L);
 #endif
 }
@@ -2363,7 +2384,7 @@ static void pvInfoWriteInfo(void)
     pvInfoDisplay = NULL;
 }
 
-void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
+void medmCAShowPvInfoDialog(DisplayInfo *di, DlElement *el)
 {
     Record *records[MAX_CALC_RECORDS * 2];
     int n, i;
@@ -2371,7 +2392,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
 
     if(!di || !el) return;
     if(pvInfo) {
-        medmPostMsg(1, "popupPvInfo: "
+        medmPostMsg(1, "medmCAPopupPvInfo: "
             "Another PV Info request is already in progress\n"
             "  It is probably having problems\n"
             "  Wait for it to finish\n");
@@ -2386,7 +2407,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
     nPvInfoPvs = n;
     pvInfo = (PvInfo *)calloc((size_t)n, sizeof(PvInfo));
     if(!pvInfo) {
-        medmPostMsg(1, "popupPvInfo: Memory allocation error\n");
+        medmPostMsg(1, "medmCAPopupPvInfo: Memory allocation error\n");
         pvInfoElement = NULL;
         pvInfoDisplay = NULL;
         nPvInfoPvs = 0;
@@ -2428,7 +2449,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
             if(status == ECA_NORMAL) {
                 pvInfo[i].descOk = True;
             } else {
-                medmPostMsg(1, "popupPvInfo: DESC: ca_search for %s: %s\n",
+                medmPostMsg(1, "medmCAPopupPvInfo: DESC: ca_search for %s: %s\n",
                             descName, ca_message(status));
             }
         }
@@ -2437,7 +2458,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
     {
         int status = ca_pend_io(CA_PEND_IO_TIME);
         if(status != ECA_NORMAL) {
-            medmPostMsg(1, "popupPvInfo: Waited %g seconds.  "
+            medmPostMsg(1, "medmCAPopupPvInfo: Waited %g seconds.  "
                 "Did not find the DESC information (%s).\n",
                 CA_PEND_IO_TIME, descName);
         }
@@ -2472,7 +2493,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
         if(status == ECA_NORMAL) {
             nPvInfoCbs++;
         } else {
-            medmPostMsg(1, "popupPvInfo: STAMP: ca_get_callback for %s: %s\n",
+            medmPostMsg(1, "medmCAPopupPvInfo: STAMP: ca_get_callback for %s: %s\n",
                         ca_name(chId), ca_message(status));
         }
 #if defined(DBR_CLASS_NAME) && DO_RTYP
@@ -2481,7 +2502,7 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
         if(status == ECA_NORMAL) {
             nPvInfoCbs++;
         } else {
-            medmPostMsg(1, "popupPvInfo: RTYP: ca_get_callback for %s: %s\n",
+            medmPostMsg(1, "medmCAPopupPvInfo: RTYP: ca_get_callback for %s: %s\n",
                         ca_name(chId), ca_message(status));
         }
 #endif
@@ -2505,15 +2526,40 @@ void medmShowPvInfoDialog(DisplayInfo *di, DlElement *el)
     }
 }
 
-void popupPvInfo(DisplayInfo *displayInfo)
+void medmCAPopupPvInfo(DisplayInfo *displayInfo)
 {
     DlElement *el = medmGtkGetSelectedElement(displayInfo);
-    medmShowPvInfoDialog(displayInfo, el);
+    medmCAShowPvInfoDialog(displayInfo, el);
 }
 
-void medmPvInfoHideWindow(void)
+void medmCAHidePvInfoWindow(void)
 {
     if(medmPvInfoWindow && GTK_IS_WINDOW(medmPvInfoWindow)) {
         gtk_widget_set_visible(medmPvInfoWindow, FALSE);
     }
 }
+
+const MedmPVBackendOps medmCAPvBackendOps = {
+    "ca",
+    medmCAPreInitialize,
+    medmCAInitialize,
+    medmCATerminate,
+    medmCAMessage,
+    medmCAPoll,
+    medmCATaskGetInfo,
+    medmCARetryConnections,
+    medmCAAllocateRecord,
+    medmCAAllocateRecordDynamicArrays,
+    medmCAAllocateDynamicRecords,
+    medmCADestroyRecord,
+    medmCARecordAddUpdateValueCb,
+    medmCARecordAddGraphicalInfoCb,
+    medmCASendDouble,
+    medmCASendLong,
+    medmCASendString,
+    medmCASendCharacterArray,
+    medmCACollectElementPvRecords,
+    medmCAPopupPvInfo,
+    medmCAShowPvInfoDialog,
+    medmCAHidePvInfoWindow
+};

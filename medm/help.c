@@ -666,7 +666,7 @@ static void medmStatusUpdateLabel(void)
     }
     statusLastRefreshTime = now;
 
-    caTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
+    medmPVTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
     medmStatusGetDisplayStats(&displayCount, &dynamicCount);
     {
         long curUpdates = medmUpdateRequestCount;
@@ -773,7 +773,7 @@ static void medmStatusReset(void)
     statusLastScreenUpdates = medmScreenUpdateCount;
     statusLastRefreshTime = g_get_monotonic_time();
     /* Discard accumulated CA events since the last sample. */
-    caTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
+    medmPVTaskGetInfo(&channelCount, &channelConnected, &caEventCount);
     medmStatusUpdateLabel();
 }
 

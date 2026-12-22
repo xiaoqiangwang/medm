@@ -33,7 +33,7 @@ void medmInit(char *displayFont)
     alarmColorPixel[ALARM_MAX-1]   = MEDM_RGB(204, 204, 204);
 
   /* Initialize Channel Access */
-    medmCAInitialize();
+    medmPVInitialize();
 
   /* Initialize DisplayInfo structures list */
     displayInfoListHead = (DisplayInfo *)calloc(1, sizeof(DisplayInfo));
@@ -56,7 +56,7 @@ void medmInit(char *displayFont)
  */
 void dmTerminateX(void)
 {
-    medmCATerminate();
+    medmPVTerminate();
 }
 
 int initMedmWidget(void)

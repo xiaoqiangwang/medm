@@ -268,10 +268,14 @@ void mainFileMenuSimpleCallback(Widget w, XtPointer cd, XtPointer cbs);
 void medmExit();
 Boolean medmSaveDisplay(DisplayInfo *, char *, Boolean);
 
-/* medmCA.c */
-int medmCAInitialize(void);
-void medmCATerminate(void);
-void caTaskGetInfo(int *channelCount, int *channelConnected, int *caEventCount);
+/* medmCA.c / medmPVA.cpp (backend-neutral PV interface) */
+int medmPVPreInitialize(void);
+int medmPVInitialize(void);
+void medmPVTerminate(void);
+const char *medmPVMessage(int status);
+void medmPVPoll(double timeout);
+void medmPVTaskGetInfo(int *channelCount, int *channelConnected,
+  int *pvEventCount);
 Record *medmAllocateRecord(char *name, void (*updateValueCb)(XtPointer),
   void (*updateGraphicalInfoCb)(XtPointer), XtPointer clientData);
 Record *medmAllocateRecordDynamicArrays(char *name, void (*updateValueCb)(XtPointer),
@@ -284,7 +288,7 @@ void medmSendDouble(Record *pr, double data);
 void medmSendLong(Record *pr, long data);
 void medmSendString(Record *pr, char *data);
 void medmSendCharacterArray(Record *pr, char *data, unsigned long size);
-void retryConnections(void);
+void medmPVRetryConnections(void);
 
 /* medmCartesianPlot.c */
 void cpEnterCellCallback(Widget w, XtPointer, XtPointer);

@@ -704,7 +704,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
             break;
         }
         case DBF_LONG: {
-            dbr_long_t *a = (dbr_long_t *)pt->recordX->array;
+            int32_t *a = (int32_t *)pt->recordX->array;
             for(j = 0; j < count; j++) {
                 CpDataSetXElement(pt->hcp, pt->trace, j, (float)a[j]);
                 CpDataSetYElement(pt->hcp, pt->trace, j, (float)j);
@@ -826,7 +826,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
             break;
         }
         case DBF_LONG: {
-            dbr_long_t *a = (dbr_long_t *)pt->recordY->array;
+            int32_t *a = (int32_t *)pt->recordY->array;
             for(j = 0; j < count; j++) {
                 CpDataSetYElement(pt->hcp, pt->trace, j, (float)a[j]);
                 CpDataSetXElement(pt->hcp, pt->trace, j, (float)j);
@@ -887,7 +887,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
                 break;
             }
             case DBF_LONG: {
-                dbr_long_t *a = (dbr_long_t *)pt->recordX->array;
+                int32_t *a = (int32_t *)pt->recordX->array;
                 for(j = 0; j < count; j++)
                     CpDataSetXElement(pt->hcp, pt->trace, j, (float)a[j]);
                 break;
@@ -949,7 +949,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
                 break;
             }
             case DBF_LONG: {
-                dbr_long_t *a = (dbr_long_t *)pt->recordY->array;
+                int32_t *a = (int32_t *)pt->recordY->array;
                 for(j = 0; j < count; j++)
                     CpDataSetYElement(pt->hcp, pt->trace, j, (float)a[j]);
                 break;
@@ -994,7 +994,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
             }
             switch(pr->dataType) {
             case DBF_LONG: {
-                dbr_long_t *a = (dbr_long_t *)pr->array;
+                int32_t *a = (int32_t *)pr->array;
                 for(j = 0; j < count; j++) {
                     if(dox) CpDataSetXElement(pt->hcp, pt->trace, j,
                                               (double)a[j]);
@@ -1055,7 +1055,7 @@ static void cartesianPlotUpdateTrace(XtPointer cd, Boolean updateLastPoint)
                 break;
             }
             case DBF_LONG: {
-                dbr_long_t *a = (dbr_long_t *)pr->array;
+                int32_t *a = (int32_t *)pr->array;
                 for(j = 0; j < count; j++) {
                     if(dox) CpDataSetXElement(pt->hcp, pt->trace, j, (float)a[j]);
                     else CpDataSetYElement(pt->hcp, pt->trace, j, (float)a[j]);

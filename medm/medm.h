@@ -98,7 +98,7 @@ extern "C" {
 #endif /* #ifdef WIN32 */
 
 #include "epicsVersion.h"
-#include "medmCA.h"
+#include "medmPV.h"
 
 #ifdef VMS
 #include "medmVMS.h"

@@ -291,7 +291,7 @@ void dmCleanupDisplayInfo(DisplayInfo *displayInfo, Boolean cleanupDisplayList)
     }
 
     /* Force a wait for all outstanding CA event completion. */
-    ca_pend_event(0.1);
+    medmPVPoll(0.1);
 
     if(displayInfo->undoInfo) destroyUndoInfo(displayInfo);
     medmDisplayResizeInvalidate(displayInfo);
@@ -1008,14 +1008,14 @@ void dmTraverseDisplayList(DisplayInfo *displayInfo)
     {
 	double t;
 	t = medmTime();
-	ca_pend_event(CA_PEND_EVENT_TIME);
+	medmPVPoll(MEDM_PV_POLL_TIME);
 	t = medmTime() - t;
 	if(t > 0.5) {
 	    print("dmTraverseDisplayList : time used by ca_pend_event = %8.1f\n",t);
 	}
     }
 #else
-    ca_pend_event(CA_PEND_EVENT_TIME);
+    medmPVPoll(MEDM_PV_POLL_TIME);
 #endif
 }
 
@@ -1071,14 +1071,14 @@ void dmTraverseAllDisplayLists()
     {
 	double t;
 	t = medmTime();
-	ca_pend_event(CA_PEND_EVENT_TIME);
+	medmPVPoll(MEDM_PV_POLL_TIME);
 	t = medmTime() - t;
 	if(t > 0.5) {
 	    print("dmTraverseAllDisplayLists : time used by ca_pend_event = %8.1f\n",t);
 	}
     }
 #else
-    ca_pend_event(CA_PEND_EVENT_TIME);
+    medmPVPoll(MEDM_PV_POLL_TIME);
 #endif
 
 }

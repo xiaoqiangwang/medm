@@ -16,26 +16,19 @@
 */
 
 /*
- * include file for widget-based display manager
+ * Channel Access backend private definitions for MEDM.
+ * Common Record definitions and the backend API live in medmPV.h.
  */
 
 #ifndef __MEDMCA_H__
 #define __MEDMCA_H__
 
-#define __USING_TIME_STAMP__
-
-#ifdef ALLOCATE_STORAGE
-#define EXTERN
-#else
-#define EXTERN extern
-#endif
-
-
 #include "cadef.h"
 #include "db_access.h"
 #include "alarm.h"			/* alarm status, severity */
+#include "medmPV.h"
 
-#define CA_PEND_EVENT_TIME	1e-6			/* formerly 0.0001    */
+#define CA_PEND_EVENT_TIME	MEDM_PV_POLL_TIME	/* formerly 0.0001    */
 #define MAX_STATE_STRING_SIZE	(db_state_text_dim+1)	/* from db_access.h   */
 				/* also have MAX_STRING_SIZE from db_access.h */
 
@@ -75,34 +68,6 @@ typedef union {
     struct dbr_ctrl_double d;
 } infoBuf;
 
-typedef struct _Record {
-    int       caId;
-    int       elementCount;
-    int       currentCount;
-    short     dataType;
-    double    value;
-    double    hopr;
-    double    lopr;
-    short     precision;
-    short     status;
-    short     severity;
-    Boolean   connected;
-    Boolean   readAccess;
-    Boolean   writeAccess;
-    char      *stateStrings[16];
-    char      *name;
-    XtPointer array;
-    TS_STAMP  time;
-
-    XtPointer clientData;
-    void (*updateValueCb)(XtPointer);
-    void (*updateGraphicalInfoCb)(XtPointer);
-    Boolean  monitorValueChanged;
-    Boolean  monitorStatusChanged;
-    Boolean  monitorSeverityChanged;
-    Boolean  monitorZeroAndNoneZeroTransition;
-} Record;
-
 typedef struct _Channel {
     int       caId;
     dataBuf   *data;
@@ -114,10 +79,4 @@ typedef struct _Channel {
     Boolean   previouslyConnected;
 } Channel;
 
-void medmDestroyRecord(Record *pr);
-void medmRecordAddUpdateValueCb(Record *pr, void (*updateValueCb)(XtPointer));
-void medmRecordAddGraphicalInfoCb(Record *pr, void (*updateGraphicalInfoCb)(XtPointer));
-/* Collect runtime Records associated with an element (same set used by
-   PV Info and execute-mode drag/drop icons). Returns number written. */
-int medmCollectElementPvRecords(struct _DlElement *el, Record **out, int maxOut);
 #endif  /* __MEDMCA_H__ */
