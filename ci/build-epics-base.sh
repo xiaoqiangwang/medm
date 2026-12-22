@@ -123,9 +123,9 @@ mkdir -p "$BASE_DIR/modules/pvxs/configure"
 printf 'EPICS_BASE = %s\n' "$BASE_ABS" > \
     "$BASE_DIR/modules/pvxs/configure/RELEASE.local"
 
-CMAKE_FLAGS=""
+CMAKE_FLAGS="-DCMAKE_INSTALL_LIBDIR=lib"
 if [ "$(uname -s)" = "Darwin" ]; then
-    CMAKE_FLAGS="-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"
+    CMAKE_FLAGS="$CMAKE_FLAGS -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"
 fi
 
 echo "Building bundled libevent in $BASE_DIR/modules/pvxs/bundle"

@@ -975,7 +975,9 @@ struct _DisplayInfo;
 typedef struct
 {
   /* Create (Allocate structures) method */
-  struct _DlElement *(*create)(); /* note: 3 args in createDlElement, 1 in createDlxxx */
+  /* One-argument clone callback.  This was an empty parameter list in the
+   * Motif code; C23 (GCC 16) now treats that as (void), so spell it out. */
+  struct _DlElement *(*create)(struct _DlElement *);
   /* Destroy (Free structures) method */
   void (*destroy)(struct _DisplayInfo *, struct _DlElement *);
   /* Execute (Make it appear on the display) method */

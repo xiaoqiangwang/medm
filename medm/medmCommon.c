@@ -28,8 +28,17 @@ static void executeDlElement(DisplayInfo *displayInfo, DlElement *dlElement);
 
 static DlList *dlElementFreeList = 0;
 
+/* DlDispatchTable::create has the one-argument clone signature used by the
+ * createDlXxx constructors.  createDlElement itself takes three arguments,
+ * so adapt it for the generic-element dispatch table. */
+static DlElement *cloneDlElement(DlElement *p)
+{
+    if(!p) return createDlElement(DL_Element, NULL, NULL);
+    return createDlElement(p->type, (XtPointer)p->structure.composite, p->run);
+}
+
 static DlDispatchTable elementDlDispatchTable = {
-    createDlElement,
+    cloneDlElement,
     destroyDlElement,
     executeDlElement,
     NULL,
