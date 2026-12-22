@@ -29,14 +29,15 @@
 #include <math.h>
 
 /* PATH_MAX */
-#ifdef WIN32
-/* Is in stdlib.h for WIN32 */
-# define PATH_MAX _MAX_PATH
-#else
-/* May be in limits.h.  Kludge it if not */
-# ifndef PATH_MAX
-# define PATH_MAX 1024
+#if defined(WIN32) && !defined(PATH_MAX)
+# if defined(_MAX_PATH)
+#  define PATH_MAX _MAX_PATH
+# else
+#  define PATH_MAX 4096
 # endif
+#elif !defined(PATH_MAX)
+/* May be in limits.h.  Kludge it if not */
+# define PATH_MAX 1024
 #endif
 
 /* For dumb SUNOS and GNU... */
@@ -70,30 +71,41 @@ extern "C" {
   /* GTK4/Cairo toolkit layer and legacy type compatibility */
 #include "medmGtk.h"
 
-  /* WIN32 differences */
+  /* Platform path and POSIX compatibility differences */
 #ifdef WIN32
   /* Path delimiter is different */
 # define MEDM_PATH_DELIMITER ';'
 # define MEDM_DIR_DELIMITER_CHAR '\\'
 # define MEDM_DIR_DELIMITER_STRING "\\"
-  /* Hummingbird extra functions including lprintf
-   *   Needs to be included after Intrinsic.h for Exceed 5
-   *   (Intrinsic.h is included in xtParams.h) */
-# include <X11/XlibXtra.h>
-  /* The following is done in Exceed 6 but not in Exceed 5
-   *   Need it to define printf as lprintf for Windows
-   *   (as opposed to Console) apps */
-# ifdef _WINDOWS
-#  ifndef printf
-#   define printf lprintf
+# include <io.h>
+# if defined(__MINGW32__)
+#  include <unistd.h>
+# else
+#  include <direct.h>
+#  ifndef getcwd
+#   define getcwd _getcwd
 #  endif
+# endif
+# ifndef access
+#  define access _access
+# endif
+# ifndef R_OK
+#  define R_OK 4
+# endif
+# ifndef W_OK
+#  define W_OK 2
+# endif
+# ifndef F_OK
+#  define F_OK 0
+# endif
+# ifndef strdup
+#  define strdup _strdup
 # endif
 #else /* #ifdef WIN32 */
   /* Path delimiter is different */
 # define MEDM_PATH_DELIMITER ':'
 # define MEDM_DIR_DELIMITER_CHAR '/'
 # define MEDM_DIR_DELIMITER_STRING "/"
-  /* WIN32 does not have unistd.h */
 # include <unistd.h>
 #endif /* #ifdef WIN32 */
 

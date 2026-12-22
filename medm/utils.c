@@ -26,12 +26,23 @@
 #include <time.h>
 #include <sys/time.h>
 
+/* Wall-clock microsecond time.  GLib's g_get_real_time() is available on
+   every platform MEDM builds on (including MinGW, where the traditional
+   gettimeofday() is not guaranteed by the C library headers). */
+static struct timeval medmGetRealTimeval(void)
+{
+    gint64 now = g_get_real_time();
+    struct timeval tv;
+    tv.tv_sec = (time_t)(now / G_GINT64_CONSTANT(1000000));
+    tv.tv_usec = (long)(now % G_GINT64_CONSTANT(1000000));
+    return tv;
+}
+
 static struct timeval medmTimerTime0 = {0, 0};
 
 static double medmMonotonicTime(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
+    struct timeval tv = medmGetRealTimeval();
     return (double)tv.tv_sec + 1.e-6 * (double)tv.tv_usec;
 }
 
@@ -42,21 +53,19 @@ double medmTime(void)
 
 void resetTimer(void)
 {
-    gettimeofday(&medmTimerTime0, NULL);
+    medmTimerTime0 = medmGetRealTimeval();
 }
 
 double getTimerDouble(void)
 {
-    struct timeval now;
-    gettimeofday(&now, NULL);
+    struct timeval now = medmGetRealTimeval();
     return (double)now.tv_sec - (double)medmTimerTime0.tv_sec +
         1.e-6 * ((double)now.tv_usec - (double)medmTimerTime0.tv_usec);
 }
 
 struct timeval getTimerTimeval(void)
 {
-    struct timeval now;
-    gettimeofday(&now, NULL);
+    struct timeval now = medmGetRealTimeval();
     now.tv_sec -= medmTimerTime0.tv_sec;
     now.tv_usec -= medmTimerTime0.tv_usec;
     return now;
@@ -187,7 +196,7 @@ int isPath(const char *fileString)
 #elif defined(WIN32)
     /* A drive specification will also indicate a full path name */
     pathTest = (fileString[0] == MEDM_DIR_DELIMITER_CHAR ||
-                fileString[1] == ':');
+                (fileString[0] != '\0' && fileString[1] == ':'));
 #else
     pathTest = (fileString[0] == MEDM_DIR_DELIMITER_CHAR);
 #endif
@@ -232,6 +241,21 @@ int convertNameToFullPath(const char *name, char *pathName, int nChars)
         }
     }
     return retVal;
+}
+
+/* Function to convert / to \ to avoid inconsistencies in WIN32.
+   Matches the original MEDM helper (compiled on all hosts; harmless on
+   POSIX where the display path code never calls it). */
+void convertDirDelimiterToWIN32(char *pathName)
+{
+    char *ptr;
+
+    if(!pathName) return;
+    ptr = strchr(pathName, '/');
+    while(ptr) {
+        *ptr = '\\';
+        ptr = strchr(ptr, '/');
+    }
 }
 
 /* Returns a pointer to the short part of the ADL file name */

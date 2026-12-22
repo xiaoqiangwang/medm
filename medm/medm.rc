@@ -1,8 +1,8 @@
-#include <Winver.h>
+#include <winver.h>
 #include "epicsVersion.h"
 #include "medmVersion.h"
 
-MEDM_ICON               ICON    DISCARDABLE     "medm.ico"
+MEDM_ICON               ICON    DISCARDABLE     "../medm.ico"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION MEDM_VERSION,MEDM_REVISION,MEDM_MODIFICATION,MEDM_PATCH_LEVEL

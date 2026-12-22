@@ -595,7 +595,7 @@ int main(int argc, char *argv[])
   }
 
   if(medmRequest->displayName) {
-    setenv("DISPLAY", medmRequest->displayName, 1);
+    g_setenv("DISPLAY", medmRequest->displayName, TRUE);
   }
 
   if(medmRequest->opMode == EXECUTE) {

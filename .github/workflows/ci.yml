@@ -1,0 +1,385 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [migrate_gtk, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build-macos:
+    name: macOS arm64 (medm.app)
+    runs-on: macos-15
+    env:
+      EPICS_HOST_ARCH: darwin-aarch64
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      GST_VERSION: '1.28.9'
+    steps:
+      - name: Checkout MEDM
+        uses: actions/checkout@v7
+        with:
+          path: extensions/src/medm
+
+      - name: Verify arm64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner architecture: $arch"
+          test "$arch" = "arm64"
+
+      - name: Install GStreamer native GTK4 framework
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o "$RUNNER_TEMP/gst-runtime.pkg" \
+            "https://gstreamer.freedesktop.org/data/pkg/osx/${GST_VERSION}/gstreamer-1.0-${GST_VERSION}-universal.pkg"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/gst-devel.pkg" \
+            "https://gstreamer.freedesktop.org/data/pkg/osx/${GST_VERSION}/gstreamer-1.0-devel-${GST_VERSION}-universal.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/gst-runtime.pkg" -target /
+          sudo installer -pkg "$RUNNER_TEMP/gst-devel.pkg" -target /
+          rm -f "$RUNNER_TEMP/gst-runtime.pkg" "$RUNNER_TEMP/gst-devel.pkg"
+          GST_BIN="/Library/Frameworks/GStreamer.framework/Versions/1.0/bin"
+          echo "$GST_BIN" >> "$GITHUB_PATH"
+          export PATH="$GST_BIN:$PATH"
+          which pkg-config
+          pkg-config --modversion gtk4
+
+      - name: Install CMake if missing
+        shell: bash
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Cache EPICS base + pvxs
+        id: cache-base
+        uses: actions/cache@v6
+        with:
+          path: base-7.0.11
+          key: epics-base-${{ runner.os }}-${{ runner.arch }}-R7.0.11-pvxs-1.5.4-v1-${{ hashFiles('extensions/src/medm/ci/build-epics-base.sh') }}
+
+      - name: Build EPICS base + pvxs
+        if: steps.cache-base.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          EPICS_HOST_ARCH: darwin-aarch64
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          set -euo pipefail
+          export PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/bin:$PATH"
+          ./extensions/src/medm/ci/build-epics-base.sh
+
+      - name: Prepare EPICS extensions scaffold
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/epics-extensions/extensions.git _extensions
+          mkdir -p extensions
+          cp -a _extensions/configure extensions/configure
+          BASE_ABS="$(cd "$PWD/base-7.0.11" && pwd)"
+          printf 'EPICS_BASE=%s\n' "$BASE_ABS" > extensions/configure/RELEASE.local
+
+      - name: Build MEDM
+        shell: bash
+        env:
+          EPICS_HOST_ARCH: darwin-aarch64
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          set -euo pipefail
+          export PATH="/Library/Frameworks/GStreamer.framework/Versions/1.0/bin:$PATH"
+          make -C extensions/src/medm -j4
+
+      - name: Package medm.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 extensions/src/medm/ci/package-macos.py \
+            --binary extensions/bin/darwin-aarch64/medm \
+            --out-dir dist \
+            --search-dir "$PWD/base-7.0.11/lib/darwin-aarch64" \
+            --search-dir "$PWD/base-7.0.11/bundle/usr/darwin-aarch64/lib" \
+            --version "3.1.22"
+
+      - name: Smoke test medm.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/medm.app/Contents/MacOS/medm -help | grep -q "Usage:"
+          codesign --verify --deep --strict dist/medm.app
+          if otool -L dist/medm.app/Contents/MacOS/medm-bin | grep -E '^[[:space:]]+/(opt|Users|Library/Frameworks)/'; then
+            echo "ERROR: bundled executable still references build-host libraries" >&2
+            exit 1
+          fi
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: medm-macos-arm64
+          path: dist/medm-macos-arm64.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux x86_64 (AppImage)
+    runs-on: ubuntu-24.04
+    # Build inside AlmaLinux 9, whose glibc 2.34 matches RHEL 9.  Building
+    # directly on Ubuntu would link against a newer glibc and produce an
+    # AppImage that RHEL 9 cannot load.  AlmaLinux 9 also ships GTK 4.12.3,
+    # new enough for GtkFileDialog (GTK 4.10+).
+    container:
+      image: almalinux:9
+    env:
+      EPICS_HOST_ARCH: linux-x86_64
+    steps:
+      - name: Install AlmaLinux 9 build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf install -y dnf-plugins-core findutils gawk
+          dnf install -y epel-release || \
+            dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+          dnf config-manager --set-enabled crb
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ make cmake pkgconf-pkg-config pkgconf \
+            git perl perl-ExtUtils-MakeMaker perl-File-Temp patch \
+            tar gzip xz zstd zip unzip curl file binutils which ca-certificates \
+            gtk4 gtk4-devel gdk-pixbuf2 gdk-pixbuf2-devel gdk-pixbuf2-modules \
+            librsvg2 librsvg2-devel gobject-introspection gobject-introspection-devel \
+            glib2 glib2-devel shared-mime-info desktop-file-utils \
+            adwaita-icon-theme hicolor-icon-theme patchelf \
+            libX11-devel libxkbcommon-devel vulkan-loader vulkan-loader-devel
+
+      - name: Checkout MEDM
+        uses: actions/checkout@v7
+        with:
+          path: extensions/src/medm
+
+      - name: Cache EPICS base + pvxs
+        id: cache-base
+        uses: actions/cache@v6
+        with:
+          path: base-7.0.11
+          key: epics-base-almalinux9-${{ runner.os }}-${{ runner.arch }}-R7.0.11-pvxs-1.5.4-v1-${{ hashFiles('extensions/src/medm/ci/build-epics-base.sh') }}
+
+      - name: Build EPICS base + pvxs
+        if: steps.cache-base.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          EPICS_HOST_ARCH: linux-x86_64
+        run: |
+          set -euo pipefail
+          ./extensions/src/medm/ci/build-epics-base.sh
+
+      - name: Prepare EPICS extensions scaffold
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/epics-extensions/extensions.git _extensions
+          mkdir -p extensions
+          cp -a _extensions/configure extensions/configure
+          BASE_ABS="$(cd "$PWD/base-7.0.11" && pwd)"
+          printf 'EPICS_BASE=%s\n' "$BASE_ABS" > extensions/configure/RELEASE.local
+
+      - name: Build MEDM
+        shell: bash
+        env:
+          EPICS_HOST_ARCH: linux-x86_64
+        run: |
+          set -euo pipefail
+          make -C extensions/src/medm -j"$(nproc)"
+
+      - name: Download linuxdeploy and GTK plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci/tools
+          curl -fL --retry 3 -o ci/tools/linuxdeploy-x86_64.AppImage \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
+          curl -fL --retry 3 -o ci/tools/linuxdeploy-plugin-gtk.sh \
+            "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh"
+          chmod +x ci/tools/linuxdeploy-x86_64.AppImage \
+                   ci/tools/linuxdeploy-plugin-gtk.sh
+
+      - name: Package AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/base-7.0.11/lib/linux-x86_64:$PWD/base-7.0.11/bundle/usr/linux-x86_64/lib:$PWD/extensions/lib/linux-x86_64:${LD_LIBRARY_PATH:-}"
+          export LINUXDEPLOY="$PWD/ci/tools/linuxdeploy-x86_64.AppImage"
+          bash extensions/src/medm/ci/package-linux.sh \
+            --binary extensions/bin/linux-x86_64/medm \
+            --out-dir dist
+
+      - name: Verify RHEL 9 glibc baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Binary/libraries must not require glibc symbols newer than 2.34.
+          BAD=0
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -q 'ELF'; then
+              if objdump -T "$f" 2>/dev/null | grep -Eq 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|[3-9]\.)'; then
+                echo "ERROR: $f requires glibc newer than 2.34" >&2
+                objdump -T "$f" | grep -E 'GLIBC_(2\.(3[5-9]|[4-9][0-9])|[3-9]\.)' >&2
+                BAD=1
+              fi
+            fi
+          done < <(find dist/medm.AppDir -type f -print0)
+          test "$BAD" -eq 0
+
+      - name: Smoke test AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/medm-linux-x86_64.AppImage -help \
+            | grep -q "Usage:"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: medm-linux-x86_64
+          path: dist/medm-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x64 (zip)
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      EPICS_HOST_ARCH: windows-x64-mingw
+    steps:
+      - name: Checkout MEDM
+        uses: actions/checkout@v7
+        with:
+          path: extensions/src/medm
+
+      - name: Setup MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git make perl patch zip unzip
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-gdk-pixbuf2
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+
+      - name: Cache EPICS base + pvxs
+        id: cache-base
+        uses: actions/cache@v6
+        with:
+          path: base-7.0.11
+          key: epics-base-ucrt64-${{ runner.os }}-${{ runner.arch }}-R7.0.11-pvxs-1.5.4-v1-${{ hashFiles('extensions/src/medm/ci/build-epics-base.sh') }}
+
+      - name: Build EPICS base + pvxs
+        if: steps.cache-base.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        env:
+          EPICS_HOST_ARCH: windows-x64-mingw
+        run: |
+          set -euo pipefail
+          ./extensions/src/medm/ci/build-epics-base.sh
+
+      - name: Prepare EPICS extensions scaffold
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/epics-extensions/extensions.git _extensions
+          mkdir -p extensions
+          cp -a _extensions/configure extensions/configure
+          BASE_ABS="$(cd "$PWD/base-7.0.11" && pwd -W)"
+          printf 'EPICS_BASE=%s\n' "$BASE_ABS" > extensions/configure/RELEASE.local
+
+      - name: Build MEDM
+        shell: msys2 {0}
+        env:
+          EPICS_HOST_ARCH: windows-x64-mingw
+        run: |
+          set -euo pipefail
+          make -C extensions/src/medm -j4
+
+      - name: Package Windows zip
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          bash extensions/src/medm/ci/package-windows.sh \
+            --binary extensions/bin/windows-x64-mingw/medm.exe \
+            --out-dir dist \
+            --search-dir "$PWD/base-7.0.11/bin/windows-x64-mingw" \
+            --search-dir "$PWD/base-7.0.11/bundle/usr/windows-x64-mingw/bin" \
+            --search-dir "$PWD/base-7.0.11/bundle/usr/windows-x64-mingw/lib" \
+            --search-dir "$PWD/base-7.0.11/lib/windows-x64-mingw"
+
+      - name: Smoke test Windows package
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PKG="$PWD/dist/medm-windows-x64"
+          test -f "$PKG/medm.cmd"
+          test -f "$PKG/medm.exe"
+          PATH="$PKG:$PATH" ldd "$PKG/medm.exe" > /tmp/medm-ldd.txt
+          if grep -qi "not found" /tmp/medm-ldd.txt; then
+            cat /tmp/medm-ldd.txt >&2
+            exit 1
+          fi
+          # Every non-system DLL must resolve inside the package directory;
+          # guard against ldd silently falling back to MSYS2/base bin dirs.
+          PKG_LC="$(printf '%s' "$PKG" | tr '[:upper:]' '[:lower:]')"
+          OUTSIDE=0
+          while IFS= read -r line; do
+            p="$(printf '%s\n' "$line" | sed -n 's/.*=> \(.*\) (0x[0-9a-fA-F]*).*/\1/p')"
+            if [ -z "$p" ]; then
+              p="$(printf '%s\n' "$line" | sed -n 's/^[[:space:]]*\(.*\.dll\) (0x[0-9a-fA-F]*).*/\1/p')"
+            fi
+            [ -n "$p" ] || continue
+            p="$(cygpath -u "$p" 2>/dev/null || printf '%s' "$p")"
+            p_lc="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
+            case "$p_lc" in
+              "$PKG_LC"/*|/c/windows/*|/c/winsxs/*|*/windows/system32/*|*/windows/syswow64/*) ;;
+              *) echo "Unbundled dependency: $p" >&2; OUTSIDE=1 ;;
+            esac
+          done < /tmp/medm-ldd.txt
+          test "$OUTSIDE" -eq 0
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: medm-windows-x64
+          path: dist/medm-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release artifacts
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          generate_release_notes: true

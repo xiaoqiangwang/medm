@@ -96,10 +96,16 @@ endif
 USR_SYS_LIBS_DEFAULT = $(GTK4_SYS_LIBS) m
 USR_SYS_LIBS_Linux = $(GTK4_SYS_LIBS) m
 USR_SYS_LIBS_Darwin = $(GTK4_SYS_LIBS)
+USR_SYS_LIBS_WIN32 = $(GTK4_SYS_LIBS)
 
-WIN32_RUNTIME=MD
-USR_CFLAGS_WIN32 += /DWIN32 /D_WINDOWS
-USR_LDFLAGS_WIN32 += /SUBSYSTEM:WINDOWS
+ifneq (,$(findstring mingw,$(EPICS_HOST_ARCH)))
+  USR_CFLAGS_WIN32 += -DWIN32 -D_WINDOWS
+  USR_LDFLAGS_WIN32 += -mwindows
+else
+  WIN32_RUNTIME=MD
+  USR_CFLAGS_WIN32 += /DWIN32 /D_WINDOWS
+  USR_LDFLAGS_WIN32 += /SUBSYSTEM:WINDOWS
+endif
 
 ifdef USE_LOGDAEMON
 USR_LIBS_Linux += LogD BS
@@ -154,7 +160,12 @@ RCS_WIN32 += medm.rc
 
 include $(TOP)/configure/RULES
 
-medm.res:../medm.ico
+# medm.rc references the icon relative to the architecture build directory
+# (../medm.ico), where windres/rc runs for both MinGW and MSVC.  Keep the
+# make dependency for Resource suffixes (.res / .coff).
+ifneq (,$(RES))
+medm$(RES):../medm.ico
+endif
 
 # **************************** Emacs Editing Sequences *****************
 # Local Variables:

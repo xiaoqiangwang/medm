@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <glib/gstdio.h>
 
 static const char *templateSuffix = ".template";
 
@@ -5306,7 +5307,10 @@ Boolean medmSaveDisplay(DisplayInfo *displayInfo, char *filename,
             return False;
         }
         errno = 0;
-        if(rename(target, backup) != 0) {
+        /* g_rename maps to MoveFileEx() on Windows so an existing backup
+           file is replaced (POSIX rename semantics), matching original
+           MEDM behavior. */
+        if(g_rename(target, backup) != 0) {
             medmPrintf(1, "\nCannot rename file: %s\n  To: %s\n  %s\n",
                        target, backup, strerror(errno));
             return False;

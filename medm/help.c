@@ -280,9 +280,7 @@ static void medmMessageMailSendClicked(GtkButton *button, gpointer user_data)
     const char *mailCmd = getenv("MEDM_MAIL_CMD");
     char *cmd;
     FILE *pp;
-#if !defined(_WIN32)
     GtkTextIter start, end;
-#endif
 
     UNREFERENCED(button);
     UNREFERENCED(user_data);
@@ -292,8 +290,7 @@ static void medmMessageMailSendClicked(GtkButton *button, gpointer user_data)
     subject = gtk_editable_get_text(GTK_EDITABLE(messageMailSubjectEntry));
     gtk_text_buffer_get_bounds(messageMailBuffer, &start, &end);
 #if defined(_WIN32)
-    body = gtk_text_buffer_get_text(messageMailBuffer, &start, &end, FALSE);
-    (void)body;
+    UNREFERENCED(body);
     return;
 #else
     {
