@@ -114,7 +114,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./dist/medm.app/Contents/MacOS/medm -help | grep -q "Usage:"
+          ./dist/medm.app/Contents/MacOS/medm -help 2>&1 | grep -q "Usage:"
           codesign --verify --deep --strict dist/medm.app
           if otool -L dist/medm.app/Contents/MacOS/medm-bin | grep -E '^[[:space:]]+/(opt|Users|Library/Frameworks)/'; then
             echo "ERROR: bundled executable still references build-host libraries" >&2
@@ -242,7 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           APPIMAGE_EXTRACT_AND_RUN=1 ./dist/medm-linux-x86_64.AppImage -help \
-            | grep -q "Usage:"
+            2>&1 | grep -q "Usage:"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v7
