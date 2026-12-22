@@ -74,6 +74,16 @@ COMMANDLINE_LIBRARY=EPICS
 LINKER_USE_RPATH = NO
 CONFIG_EOF
 
+# MSYS2 UCRT64 currently ships GCC 16, whose libstdc++ headers no longer
+# pull in <cstdint> transitively; pvxs 1.5.4's headers use uint8_t without
+# including it.  Inject the standard header for all C++ targets on Windows.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        printf 'USR_CXXFLAGS += -include cstdint\n' >> \
+            "$BASE_DIR/configure/CONFIG_SITE.local"
+        ;;
+esac
+
 # EPICS' Darwin OS config (CONFIG_SITE.darwinCommon.darwinCommon) is read
 # after configure/CONFIG_SITE.local and unconditionally defaults
 # COMMANDLINE_LIBRARY to READLINE.  Put the override in the Darwin site file
