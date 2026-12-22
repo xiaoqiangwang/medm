@@ -64,10 +64,6 @@
 #define UNREFERENCED(x)
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
   /* GTK4/Cairo toolkit layer and legacy type compatibility */
 #include "medmGtk.h"
 
@@ -110,6 +106,11 @@ extern "C" {
 #endif /* #ifdef WIN32 */
 
 #include "epicsVersion.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "medmPV.h"
 
 #ifdef VMS

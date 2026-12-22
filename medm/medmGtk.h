@@ -29,6 +29,10 @@
 #include <cairo.h>
 #include <pango/pangocairo.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Legacy basic types                                                 */
 /* ------------------------------------------------------------------ */
@@ -448,6 +452,10 @@ void medmHiddenMarkersCleanup(struct _DisplayInfo *di);
 Boolean medmPrintDisplay(struct _DisplayInfo *di);
 Boolean medmExportDisplay(struct _DisplayInfo *di, const char *filename);
 void    medmExportDisplayPngDialog(struct _DisplayInfo *di);
+
+#ifdef __cplusplus
+}
+#endif
 
 /* Utility */
 static inline int medmRound(double x)

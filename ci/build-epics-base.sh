@@ -7,6 +7,14 @@ BASE_TAG="${EPICS_BASE_TAG:-R7.0.11}"
 PVXS_TAG="${PVXS_TAG:-1.5.4}"
 BASE_DIR="${BASE_DIR:-$PWD/base-7.0.11}"
 
+# LINKER_USE_RPATH=NO is required for a relocatable build, so Linux host
+# tools executed during the base build need LD_LIBRARY_PATH to locate the
+# just-built shared libraries.
+if [ "$(uname -s)" = "Linux" ]; then
+    _base_arch="${EPICS_HOST_ARCH:-linux-x86_64}"
+    export LD_LIBRARY_PATH="$BASE_DIR/lib/$_base_arch:$BASE_DIR/bin/$_base_arch:$BASE_DIR/bundle/usr/$_base_arch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 # MSYS2 cannot auto-detect the EPICS MinGW host architecture name.
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)

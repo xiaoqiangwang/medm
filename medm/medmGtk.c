@@ -3218,9 +3218,7 @@ void medmGtkSetCursor(GtkWidget *widget, const char *name)
     g_snprintf(key, sizeof(key), "name:%s", name);
     cursor = (GdkCursor *)g_hash_table_lookup(cursorCache, key);
     if(!cursor) {
-        GdkDisplay *display = gtk_widget_get_display(widget);
-        cursor = gdk_cursor_new_from_name(display ? display :
-            gdk_display_get_default(), name);
+        cursor = gdk_cursor_new_from_name(name, NULL);
         if(cursor) {
             g_hash_table_insert(cursorCache, g_strdup(key), cursor);
         }

@@ -195,6 +195,7 @@ jobs:
           EPICS_HOST_ARCH: linux-x86_64
         run: |
           set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/base-7.0.11/lib/linux-x86_64:$PWD/base-7.0.11/bundle/usr/linux-x86_64/lib:$PWD/extensions/lib/linux-x86_64:${LD_LIBRARY_PATH:-}"
           make -C extensions/src/medm -j"$(nproc)"
 
       - name: Download linuxdeploy and GTK plugin
