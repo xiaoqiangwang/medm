@@ -1386,8 +1386,10 @@ static DlElement *editCreateElement(int type, int x, int y,
     case DL_Image:          pE = createDlImage(NULL); break;
     case DL_Meter:          pE = createDlMeter(NULL); break;
     case DL_Bar:            pE = createDlBar(NULL); break;
+    case DL_StripChart:     pE = createDlStripChart(NULL); break;
     case DL_TextUpdate:     pE = createDlTextUpdate(NULL); break;
     case DL_Indicator:      pE = createDlIndicator(NULL); break;
+    case DL_CartesianPlot:  pE = createDlCartesianPlot(NULL); break;
     case DL_Byte:           pE = createDlByte(NULL); break;
     case DL_ChoiceButton:   pE = createDlChoiceButton(NULL); break;
     case DL_TextEntry:      pE = createDlTextEntry(NULL); break;
