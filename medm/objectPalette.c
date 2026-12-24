@@ -50,7 +50,7 @@ static const MedmPaletteItem monitorItems[] = {
     {"Strip Chart",   "stripChart",    DL_StripChart,     False, True},
     {"Text Update",   "textUpdate",    DL_TextUpdate,     False, True},
     {"Scale",         "indicator",     DL_Indicator,      False, True},
-    {"Cartesian Plot","cartesianPlot", DL_CartesianPlot,  True, False},
+    {"Cartesian Plot","cartesianPlot", DL_CartesianPlot,  False, True},
     {"Byte",          "byte",          DL_Byte,           False, True}
 };
 
