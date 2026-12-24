@@ -102,17 +102,11 @@ static GtkWidget *medmPaletteMakeButton(const MedmPaletteItem *item,
 
     pb = medmPalettePixbufNew(item->iconName);
     if(pb) {
-        GdkPixbuf *scaled = gdk_pixbuf_scale_simple(pb, 29, 29,
-                                                    GDK_INTERP_NEAREST);
-        if(scaled) {
-            g_object_unref(pb);
-            pb = scaled;
-        }
         img = gtk_image_new_from_pixbuf(pb);
         g_object_unref(pb);
-        gtk_widget_set_halign(img, GTK_ALIGN_FILL);
-        gtk_widget_set_valign(img, GTK_ALIGN_FILL);
-        gtk_widget_set_size_request(img, 29, 29);
+        gtk_widget_set_halign(img, GTK_ALIGN_CENTER);
+        gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+        gtk_widget_set_size_request(img, 25, 25);
         gtk_button_set_child(GTK_BUTTON(btn), img);
     } else {
         gtk_button_set_label(GTK_BUTTON(btn), item->tooltip);
@@ -217,6 +211,9 @@ static void medmPaletteInstallCss(GtkWidget *win)
         "  box-shadow: inset 1px 1px 0 #ffffff,"
         "              inset -1px -1px 0 #8b8b8b;"
         "  outline: none;"
+        "}"
+        "button.medm-palette-button image {"
+        "  -gtk-icon-size: 25px;"
         "}"
         "button.medm-palette-button:hover {"
         "  background-color: #e6e6e6;"
