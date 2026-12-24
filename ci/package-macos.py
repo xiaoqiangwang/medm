@@ -120,7 +120,7 @@ def main() -> int:
                     default="/Library/Frameworks/GStreamer.framework/Versions/1.0")
     ap.add_argument("--search-dir", action="append", default=[],
                     help="extra directory used to resolve @rpath dependencies")
-    ap.add_argument("--version", default="4.0.0")
+    ap.add_argument("--version", default="4.0.1")
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parent.parent

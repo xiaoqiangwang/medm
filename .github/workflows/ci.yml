@@ -108,7 +108,7 @@ jobs:
             --out-dir dist \
             --search-dir "$PWD/base-7.0.11/lib/darwin-aarch64" \
             --search-dir "$PWD/base-7.0.11/bundle/usr/darwin-aarch64/lib" \
-            --version "4.0.0"
+            --version "4.0.1"
 
       - name: Smoke test medm.app
         shell: bash
