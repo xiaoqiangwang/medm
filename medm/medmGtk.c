@@ -255,6 +255,43 @@ void medmRemoveSource(guint sourceId)
 /* ------------------------------------------------------------------ */
 /* Logging / legacy message helpers                                   */
 /* ------------------------------------------------------------------ */
+typedef struct {
+    int priority;
+    char *msg;
+} MedmPendingLogMessage;
+
+static GMutex medmPendingLogMutex;
+static GQueue medmPendingLogQueue = G_QUEUE_INIT;
+static gboolean medmPendingLogScheduled = FALSE;
+
+static void medmLogDeliver(int priority, const char *msg)
+{
+    medmMessageLogAppend(msg);
+    if(priority && medmRaiseMessageWindow && medmAppIsRunning()) {
+        medmShowMessageWindow(True);
+    }
+}
+
+static gboolean medmLogDrainIdle(gpointer data)
+{
+    GQueue local = G_QUEUE_INIT;
+    MedmPendingLogMessage *entry;
+
+    UNREFERENCED(data);
+    g_mutex_lock(&medmPendingLogMutex);
+    while(!g_queue_is_empty(&medmPendingLogQueue)) {
+        g_queue_push_tail(&local, g_queue_pop_head(&medmPendingLogQueue));
+    }
+    medmPendingLogScheduled = FALSE;
+    g_mutex_unlock(&medmPendingLogMutex);
+    while((entry = (MedmPendingLogMessage *)g_queue_pop_head(&local))) {
+        medmLogDeliver(entry->priority, entry->msg);
+        g_free(entry->msg);
+        g_free(entry);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 void medmGtkLog(int priority, const char *prefix, const char *format, va_list ap)
 {
     char *msg;
@@ -269,9 +306,30 @@ void medmGtkLog(int priority, const char *prefix, const char *format, va_list ap
     }
     fputs(msg, stderr);
     fflush(stderr);
-    medmMessageLogAppend(msg);
-    if(priority && medmRaiseMessageWindow && medmAppIsRunning()) {
-        medmShowMessageWindow(True);
+    if(g_main_context_is_owner(g_main_context_default())) {
+        medmLogDeliver(priority, msg);
+    } else {
+        MedmPendingLogMessage *entry =
+            g_new(MedmPendingLogMessage, 1);
+        gboolean schedule = FALSE;
+        if(entry) {
+            entry->priority = priority;
+            entry->msg = g_strdup(msg);
+            if(entry->msg) {
+                g_mutex_lock(&medmPendingLogMutex);
+                g_queue_push_tail(&medmPendingLogQueue, entry);
+                if(!medmPendingLogScheduled) {
+                    medmPendingLogScheduled = TRUE;
+                    schedule = TRUE;
+                }
+                g_mutex_unlock(&medmPendingLogMutex);
+            } else {
+                g_free(entry);
+            }
+        }
+        if(schedule) {
+            g_main_context_invoke(NULL, medmLogDrainIdle, NULL);
+        }
     }
     g_free(msg);
 }
