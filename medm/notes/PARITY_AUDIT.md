@@ -358,11 +358,13 @@ listed separately at the end. No code was changed for this audit.
     - Original warning dialog offers OK/List Them, logs outliers and display
       dimensions. GTK simple info dialog only.
 
-62. **Main window accelerators/no-display sensitivity differ**
-    - Original text menu accelerators (Ctrl+O/S/L/X, Shift+Del/Ctrl+Ins/...);
-      Edit/Palettes disabled when no display. GTK no accelerators/actions
-      bindings; menu sensitivity only mode-based; canvas Ctrl+S saves current
-      display instead of multi-display cursor pick.
+62. **Main window accelerators/canvas save shortcut differ**
+    - Original Help->Overview Ctrl+H accelerator and menu mnemonics are not
+      bound in GTK. File New/Save/Save All/Save As and Edit/Palettes
+      sensitivity now match original (File actions are mode-gated even with no
+      display open; Edit/Palettes also require a display), but canvas Ctrl+S
+      saves the active display directly instead of using the multi-display
+      cursor pick used by the File->Save menu action.
 
 63. **Startup options ineffective**
     - `-displayFont` ignored (`medmInit` unreferenced), `-bigMousePointer` and

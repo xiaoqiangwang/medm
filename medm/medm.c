@@ -351,6 +351,7 @@ void medmOpenRemoteDisplay(const char *path, const char *macroString,
         fclose(filePtr);
         if(globalDisplayListTraversalMode == DL_EDIT) {
             medmPaletteSync();
+            medmMainWindowSyncMode();
         }
     } else {
         medmPrintf(1, "  Could not open requested file: \"%s\"\n", path);
@@ -771,8 +772,11 @@ static const char *mainActionNames[MAIN_ACT_COUNT] = {
     "help-new", "help-tech", "help-onhelp", "help-version"
 };
 
-static const MainActionId mainEditOnlyActions[] = {
-    MAIN_ACT_NEW, MAIN_ACT_SAVE, MAIN_ACT_SAVE_ALL, MAIN_ACT_SAVE_AS,
+static const MainActionId mainEditFileActions[] = {
+    MAIN_ACT_NEW, MAIN_ACT_SAVE, MAIN_ACT_SAVE_ALL, MAIN_ACT_SAVE_AS
+};
+
+static const MainActionId mainEditDisplayActions[] = {
     MAIN_ACT_UNDO, MAIN_ACT_REDO, MAIN_ACT_CUT, MAIN_ACT_COPY, MAIN_ACT_PASTE,
     MAIN_ACT_RAISE, MAIN_ACT_LOWER, MAIN_ACT_GROUP, MAIN_ACT_UNGROUP,
     MAIN_ACT_ALIGN_LEFT, MAIN_ACT_ALIGN_HCENTER, MAIN_ACT_ALIGN_RIGHT,
@@ -1487,6 +1491,7 @@ static void mainDoAction(int id)
                 currentDisplayInfo = newDi;
                 medmGtkPresentWindow(newDi);
                 medmPaletteSync();
+                medmMainWindowSyncMode();
             }
         }
         break;
@@ -1968,7 +1973,6 @@ void medmMainWindowSyncMode(void)
                         !mainStartedExecuteOnly) ? True : False;
     Boolean hasDisplay = (displayInfoListHead &&
                           displayInfoListHead->next != NULL) ? True : False;
-    Boolean editEnabled = (editMode && hasDisplay) ? True : False;
 
     mainModeSyncing = True;
     if(modeEditToggle && modeExecToggle) {
@@ -1979,13 +1983,25 @@ void medmMainWindowSyncMode(void)
     }
     mainModeSyncing = False;
 
-    for(i = 0; i < (int)(sizeof(mainEditOnlyActions) /
-                         sizeof(mainEditOnlyActions[0])); i++) {
-        MainActionId id = mainEditOnlyActions[i];
+    /* Original modeCallback() toggles File New/Save/Save All/Save As
+       sensitivity on mode alone, so a new display can be created when
+       none is open. */
+    for(i = 0; i < (int)(sizeof(mainEditFileActions) /
+                         sizeof(mainEditFileActions[0])); i++) {
+        MainActionId id = mainEditFileActions[i];
         if(mainActionObjs[id]) {
-            /* Original Edit and Palettes menus are disabled when no
-               display is open (disableEditFunctions). */
-            g_simple_action_set_enabled(mainActionObjs[id], editEnabled);
+            g_simple_action_set_enabled(mainActionObjs[id], editMode);
+        }
+    }
+
+    /* Original Edit and Palettes menus are disabled when no display is
+       open (disableEditFunctions). */
+    for(i = 0; i < (int)(sizeof(mainEditDisplayActions) /
+                         sizeof(mainEditDisplayActions[0])); i++) {
+        MainActionId id = mainEditDisplayActions[i];
+        if(mainActionObjs[id]) {
+            g_simple_action_set_enabled(mainActionObjs[id],
+                                        editMode && hasDisplay);
         }
     }
 }
