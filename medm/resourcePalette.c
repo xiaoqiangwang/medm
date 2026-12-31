@@ -1228,6 +1228,8 @@ static void propRefreshWidget(MedmPropCtx *ctx)
         gtk_drop_down_set_selected(GTK_DROP_DOWN(ctx->widget),
             *(Boolean *)ctx->ptr ? 1u : 0u);
         break;
+    default:
+        break;
     }
     ctx->updating = False;
 }
@@ -1673,13 +1675,13 @@ void medmResourcePaletteCreateWindow(void)
     if(!resourceCssProvider) {
         GdkDisplay *display = gtk_widget_get_display(win);
         resourceCssProvider = gtk_css_provider_new();
-        gtk_css_provider_load_from_data(resourceCssProvider,
+        medmCssProviderLoadFromString(resourceCssProvider,
             "button.medm-color-swatch {"
             " padding: 0; margin: 0;"
             " min-width: 0; min-height: 0;"
             " border-radius: 0;"
             "}"
-            "button.medm-color-swatch > box { padding: 0; }", -1);
+            "button.medm-color-swatch > box { padding: 0; }");
         if(display) {
             gtk_style_context_add_provider_for_display(display,
                 GTK_STYLE_PROVIDER(resourceCssProvider),

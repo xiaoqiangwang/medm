@@ -485,7 +485,6 @@ void medmStartup(void)
 int main(int argc, char *argv[])
 {
   int i;
-  char versionString[60];
   char *envHelpPath;
   int status;
 
@@ -661,7 +660,6 @@ int main(int argc, char *argv[])
   destroyMedmWidget();
   medmPVTerminate();
   requestDestroy(medmRequest);
-  UNREFERENCED(versionString);
   return 0;
 }
 

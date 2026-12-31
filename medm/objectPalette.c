@@ -93,6 +93,7 @@ static GtkWidget *medmPaletteMakeButton(const MedmPaletteItem *item,
 {
     GtkWidget *btn, *img;
     GdkPixbuf *pb;
+    GdkTexture *texture;
 
     btn = gtk_toggle_button_new();
     gtk_widget_add_css_class(btn, "medm-palette-button");
@@ -102,13 +103,18 @@ static GtkWidget *medmPaletteMakeButton(const MedmPaletteItem *item,
 
     pb = medmPalettePixbufNew(item->iconName);
     if(pb) {
-        img = gtk_image_new_from_pixbuf(pb);
+        texture = medmTextureNewForPixbuf(pb);
         g_object_unref(pb);
-        gtk_widget_set_halign(img, GTK_ALIGN_CENTER);
-        gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
-        gtk_widget_set_size_request(img, 25, 25);
-        gtk_button_set_child(GTK_BUTTON(btn), img);
-    } else {
+        if(texture) {
+            img = gtk_image_new_from_paintable(GDK_PAINTABLE(texture));
+            g_object_unref(texture);
+            gtk_widget_set_halign(img, GTK_ALIGN_CENTER);
+            gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+            gtk_widget_set_size_request(img, 25, 25);
+            gtk_button_set_child(GTK_BUTTON(btn), img);
+        }
+    }
+    if(!gtk_button_get_child(GTK_BUTTON(btn))) {
         gtk_button_set_label(GTK_BUTTON(btn), item->tooltip);
     }
 
@@ -198,7 +204,7 @@ static void medmPaletteInstallCss(GtkWidget *win)
 
     if(paletteCssProvider) return;
     paletteCssProvider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(paletteCssProvider,
+    medmCssProviderLoadFromString(paletteCssProvider,
         "button.medm-palette-button {"
         "  padding: 0;"
         "  margin: 0;"
@@ -230,7 +236,7 @@ static void medmPaletteInstallCss(GtkWidget *win)
         "}"
         "button.medm-palette-button:disabled {"
         "  opacity: 0.35;"
-        "}", -1);
+        "}");
     display = gtk_widget_get_display(win);
     if(display) {
         gtk_style_context_add_provider_for_display(display,

@@ -1236,7 +1236,7 @@ DlColormap *parseAndExtractExternalColormap(DisplayInfo *displayInfo,
     char token[MAX_TOKEN_LENGTH];
     char msg[2*MAX_TOKEN_LENGTH];
     TOKEN tokenType;
-    int nestingLevel = 0, done = 0;
+    int done = 0;
 
     externalFilePtr = dmOpenUsableFile(filename, NULL);
     if(externalFilePtr == NULL) {
@@ -1265,12 +1265,6 @@ DlColormap *parseAndExtractExternalColormap(DisplayInfo *displayInfo,
 		}
 		break;
 	    case T_EQUAL:
-		break;
-	    case T_LEFT_BRACE:
-		nestingLevel++;
-		break;
-	    case T_RIGHT_BRACE:
-		nestingLevel--;
 		break;
 	    default:
 		break;

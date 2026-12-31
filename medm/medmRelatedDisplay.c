@@ -113,7 +113,7 @@ static void drawRelatedDisplayButton(cairo_t *cr, DlObject *obj,
     const char *lbl = label ? label : "";
     char textBuf[MAX_TOKEN_LENGTH];
     int fontIdx;
-    double fontH, arrowW, innerH, iconSize, tw, total, startX, centerY;
+    double arrowW, innerH, iconSize, tw, total, startX, centerY;
 
     medmDrawBevel(cr, obj->x, obj->y, obj->width, obj->height,
                   !pressed, bg);
@@ -133,7 +133,6 @@ static void drawRelatedDisplayButton(cairo_t *cr, DlObject *obj,
         text = textBuf;
     }
     fontIdx = controllerFontIndex(obj->height, 0.90);
-    fontH = medmFontAscent(fontIdx) + medmFontDescent(fontIdx);
     arrowW = showArrow ? 10.0 : 0.0;
     innerH = MIN(obj->width - 8.0, obj->height - 8.0);
     if(innerH < 4.0) innerH = MAX(2.0, MIN(obj->width, obj->height) - 4.0);
@@ -171,7 +170,6 @@ static void drawRelatedDisplayButton(cairo_t *cr, DlObject *obj,
         cairo_close_path(cr);
         cairo_fill(cr);
     }
-    UNREFERENCED(fontH);
 }
 
 static void drawRelatedStipple(cairo_t *cr, DlObject *obj, Pixel fg)
@@ -313,7 +311,7 @@ static void relatedDisplayOpenEntry(DisplayInfo *di, DlElement *el,
         if(!req) return;
         req->parent = di;
         req->name = strdup(rd->display[index].name);
-        req->args = strdup(rd->display[index].args ? rd->display[index].args : "");
+        req->args = strdup(rd->display[index].args);
         if(!req->name || !req->args) {
             free(req->name);
             free(req->args);

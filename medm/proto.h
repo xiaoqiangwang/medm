@@ -259,7 +259,6 @@ int xInfoMsg(Widget parent, const char *fmt, ...);
 void addDisplayHelpProtocol(DisplayInfo *displayInfo);
 
 /* medm.c */
-int main(int argc, char *argv[]);
 Widget buildMenu(Widget,int,char*,char,menuEntry_t*);
 void createEditModeMenu(DisplayInfo *displayInfo);
 void disableEditFunctions();

@@ -179,7 +179,6 @@ void medmGtkInit(int argc, char **argv)
 void medmGtkRun(void)
 {
     char *dummyArgv[2] = {(char *)"medm", NULL};
-    int status;
 
     if(!medmGtkApp) {
         medmGtkInit(0, NULL);
@@ -205,19 +204,17 @@ void medmGtkRun(void)
                 g_dbus_connection_flush_sync(conn, NULL, NULL);
             }
             /* Let GApplication perform normal remote-run teardown/unregister. */
-            status = g_application_run(G_APPLICATION(medmGtkApp), 1, dummyArgv);
-            UNREFERENCED(status);
+            g_application_run(G_APPLICATION(medmGtkApp), 1, dummyArgv);
             g_object_unref(medmGtkApp);
             medmGtkApp = NULL;
             return;
         }
     }
     medmGtkRunning = TRUE;
-    status = g_application_run(G_APPLICATION(medmGtkApp), 1, dummyArgv);
+    g_application_run(G_APPLICATION(medmGtkApp), 1, dummyArgv);
     medmGtkRunning = FALSE;
     g_object_unref(medmGtkApp);
     medmGtkApp = NULL;
-    UNREFERENCED(status);
 }
 
 void medmGtkQuit(void)
@@ -367,6 +364,27 @@ void print(const char *fmt, ...)
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
+}
+
+void medmCssProviderLoadFromString(GtkCssProvider *provider, const char *css)
+{
+    if(!provider || !css) return;
+#if GTK_CHECK_VERSION(4, 12, 0)
+    gtk_css_provider_load_from_string(provider, css);
+#else
+    gtk_css_provider_load_from_data(provider, css, -1);
+#endif
+}
+
+GdkTexture *medmTextureNewForPixbuf(GdkPixbuf *pixbuf)
+{
+    GdkTexture *texture;
+
+    if(!pixbuf) return NULL;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    texture = gdk_texture_new_for_pixbuf(pixbuf);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    return texture;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2767,7 +2785,7 @@ static void medmEntryShow(MedmCanvasState *state, DlElement *el)
         " font-size: %dpx;"
         "}",
         (unsigned int)bg, (unsigned int)fg, (unsigned int)fg, fontSize);
-    gtk_css_provider_load_from_data(state->entryCss, css, -1);
+    medmCssProviderLoadFromString(state->entryCss, css);
     if(!state->entryCssAdded && state->entry) {
         GdkDisplay *display = gtk_widget_get_display(state->entry);
         if(display) {
@@ -3839,7 +3857,6 @@ static Boolean medmResizeShiftHeld(void)
 static void medmDisplayHandleResize(DisplayInfo *di, int newW, int newH)
 {
     DlElement *pD;
-    MedmCanvasState *state;
     int oldW, oldH;
     void *undoToken = NULL;
 
@@ -4275,13 +4292,13 @@ static void medmColorPaletteEnsureCss(GtkWidget *widget)
     display = gtk_widget_get_display(widget);
     if(!display) return;
     medmColorSwatchCssProvider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(medmColorSwatchCssProvider,
+    medmCssProviderLoadFromString(medmColorSwatchCssProvider,
         "button.medm-color-swatch {"
         " padding: 0; margin: 0;"
         " min-width: 0; min-height: 0;"
         " border-radius: 0;"
         "}"
-        "button.medm-color-swatch > box { padding: 0; }", -1);
+        "button.medm-color-swatch > box { padding: 0; }");
     gtk_style_context_add_provider_for_display(display,
         GTK_STYLE_PROVIDER(medmColorSwatchCssProvider),
         GTK_STYLE_PROVIDER_PRIORITY_USER);

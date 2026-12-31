@@ -160,6 +160,10 @@ void medmDrawTextClipped(cairo_t *cr, int fontIndex, double x, double yBaseline,
                          const char *text, Pixel color,
                          double clipX, double clipY, double clipW, double clipH);
 
+/* GTK compatibility helpers */
+void medmCssProviderLoadFromString(GtkCssProvider *provider, const char *css);
+GdkTexture *medmTextureNewForPixbuf(GdkPixbuf *pixbuf);
+
 /* ------------------------------------------------------------------ */
 /* Display/window/redraw support                                      */
 /* ------------------------------------------------------------------ */

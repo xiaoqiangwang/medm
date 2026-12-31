@@ -1032,7 +1032,7 @@ static void stripChartGrowHistory(MedmStripChart *psc, int newW)
     double *oldMin, *oldMax;
     int oldCap, oldNextSlot;
     double *newMin, *newMax;
-    int x, i, c;
+    int x, i;
 
     if(!psc || newW <= 0) return;
     oldMin = psc->histMin;

@@ -322,7 +322,6 @@ static void compositeFileParseGtk(DisplayInfo *displayInfo,
     DlComposite *dlComposite;
     int minX, minY, maxX, maxY, oldX, oldY;
     int displayH, displayW;
-    static char versionBuffer[32];
 
     if(!displayInfo || !dlElement) return;
     dlComposite = dlElement->structure.composite;
@@ -403,7 +402,6 @@ static void compositeFileParseGtk(DisplayInfo *displayInfo,
         tokenType = getToken(displayInfo, token);
     }
     fclose(filePtr);
-    UNREFERENCED(versionBuffer);
 
     if(IsEmpty(dlComposite->dlElementList)) {
         goto RETURN;

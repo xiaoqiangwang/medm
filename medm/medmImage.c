@@ -300,6 +300,7 @@ static Boolean imageReadStreamData(const char *path, const char *imageName,
 /* Decode a GIF animation into individual frame pixbufs and delays (ms),
  * using GdkPixbufAnimation from memory.  The GIF block parser supplies the
  * exact frame count/delays (preserving duplicate frames and stdin input). */
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static Boolean imageLoad(MedmImage *pi, DlImage *dlImage)
 {
     char *path = NULL;
@@ -460,6 +461,7 @@ static Boolean imageLoad(MedmImage *pi, DlImage *dlImage)
     }
     return ok;
 }
+G_GNUC_END_IGNORE_DEPRECATIONS
 
 static gboolean imageAnimationCb(gpointer data)
 {
@@ -681,6 +683,40 @@ static void imageFillRect(cairo_t *cr, DlObject *obj,
     cairo_restore(cr);
 }
 
+static void imageSetSourcePixbuf(cairo_t *cr, GdkPixbuf *pixbuf,
+                                 double x, double y)
+{
+    cairo_format_t format;
+    cairo_surface_t *surface;
+    GdkTexture *texture;
+    unsigned char *data;
+    int pw, ph, stride;
+
+    if(!cr || !pixbuf) return;
+    pw = gdk_pixbuf_get_width(pixbuf);
+    ph = gdk_pixbuf_get_height(pixbuf);
+    if(pw <= 0 || ph <= 0) return;
+    format = gdk_pixbuf_get_n_channels(pixbuf) == 3 ?
+        CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32;
+    surface = cairo_image_surface_create(format, pw, ph);
+    if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return;
+    }
+    texture = medmTextureNewForPixbuf(pixbuf);
+    if(!texture) {
+        cairo_surface_destroy(surface);
+        return;
+    }
+    data = cairo_image_surface_get_data(surface);
+    stride = cairo_image_surface_get_stride(surface);
+    gdk_texture_download(texture, data, (gsize)stride);
+    g_object_unref(texture);
+    cairo_surface_mark_dirty(surface);
+    cairo_set_source_surface(cr, surface, x, y);
+    cairo_surface_destroy(surface);
+}
+
 static void imageDrawPixbuf(cairo_t *cr, DlObject *obj, GdkPixbuf *pixbuf)
 {
     int pw, ph;
@@ -695,7 +731,7 @@ static void imageDrawPixbuf(cairo_t *cr, DlObject *obj, GdkPixbuf *pixbuf)
         cairo_translate(cr, obj->x, obj->y);
         cairo_scale(cr, (double)obj->width / (double)pw,
                         (double)obj->height / (double)ph);
-        gdk_cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
+        imageSetSourcePixbuf(cr, pixbuf, 0, 0);
         cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
         cairo_paint(cr);
         cairo_restore(cr);

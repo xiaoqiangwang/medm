@@ -983,7 +983,6 @@ void removeDlDisplayListElementsExceptDisplay(DisplayInfo * displayInfo,
 void dmTraverseDisplayList(DisplayInfo *displayInfo)
 {
     DlElement *pE;
-    Dimension width, height;
 
   /* Traverse the display list */
 #if DEBUG_TRAVERSAL
@@ -991,16 +990,12 @@ void dmTraverseDisplayList(DisplayInfo *displayInfo)
     dumpDlElementList(displayInfo->dlElementList);
 #endif
     pE = FirstDlElement(displayInfo->dlElementList);
-    width = pE->structure.display->object.width;
-    height = pE->structure.display->object.height;
     while(pE) {
 	if(pE->run->execute) (pE->run->execute)(displayInfo,pE);
 	pE = pE->next;
     }
 
   /* Update the window (GTK4 Cairo canvas) */
-    UNREFERENCED(width);
-    UNREFERENCED(height);
     medmRequestRedraw(displayInfo);
 
   /* Poll CA */
@@ -1029,7 +1024,6 @@ void dmTraverseAllDisplayLists()
 {
     DisplayInfo *displayInfo;
     DlElement *pE;
-    Dimension width, height;
 
     displayInfo = displayInfoListHead->next;
 
@@ -1045,8 +1039,6 @@ void dmTraverseAllDisplayLists()
        *  for this display. */
 	displayInfo->elementsExecuted = False;
 	pE = FirstDlElement(displayInfo->dlElementList);
-	width = pE->structure.display->object.width;
-	height = pE->structure.display->object.height;
 	while(pE) {
 
 	    pE->updateType = WIDGET;
@@ -1059,8 +1051,6 @@ void dmTraverseAllDisplayLists()
 	displayInfo->elementsExecuted = True;
 
       /* Update the window */
-	UNREFERENCED(width);
-	UNREFERENCED(height);
 	medmRequestRedraw(displayInfo);
 
 	displayInfo = displayInfo->next;

@@ -789,7 +789,6 @@ void popupDisplayListDlg(void)
     GtkWidget *win, *box, *topLabel, *scroll, *buttons, *raiseBtn;
     GtkWidget *closeDispBtn, *refreshBtn, *closeBtn;
     char title[128];
-    GList *only;
 
     if(displayListWindow) {
         gtk_window_present(GTK_WINDOW(displayListWindow));
@@ -852,8 +851,6 @@ void popupDisplayListDlg(void)
                      G_CALLBACK(displayListCloseRequest), NULL);
     gtk_window_set_child(GTK_WINDOW(win), box);
     refreshDisplayListDlg();
-    only = NULL;
-    UNREFERENCED(only);
     gtk_window_present(GTK_WINDOW(win));
 }
 

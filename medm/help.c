@@ -849,9 +849,8 @@ static void medmStatusCreateWindow(void)
     modeBtn = gtk_button_new_with_label("Mode");
     {
         GtkCssProvider *css = gtk_css_provider_new();
-        gtk_css_provider_load_from_data(css,
-            "button.medm-status-button { padding: 1px 4px; min-height: 0; }",
-            -1);
+        medmCssProviderLoadFromString(css,
+            "button.medm-status-button { padding: 1px 4px; min-height: 0; }");
         if(css) {
             GdkDisplay *display = gtk_widget_get_display(win);
             if(display) {
